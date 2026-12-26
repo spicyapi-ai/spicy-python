@@ -10,6 +10,7 @@ from __future__ import annotations
 import base64
 import builtins
 import concurrent.futures
+import contextlib
 import hashlib
 import http.client
 import http.server
@@ -17,11 +18,14 @@ import importlib.util
 import json
 import os
 import pathlib
+import socket
 import ssl
+import subprocess
 import tempfile
 import threading
 import time
 import unittest
+from collections.abc import Callable
 from unittest import mock
 
 MODULE_PATH = pathlib.Path(__file__).parents[1] / "src" / "spicyapi" / "_client.py"
@@ -44,6 +48,92 @@ def start_server(handler_cls: type[http.server.BaseHTTPRequestHandler]):
 def stop_server(server: http.server.ThreadingHTTPServer) -> None:
     server.shutdown()
     server.server_close()
+
+
+def create_loopback_tls_contexts(temp_dir: str) -> tuple[ssl.SSLContext, ssl.SSLContext]:
+    cert_path = os.path.join(temp_dir, "cert.pem")
+    key_path = os.path.join(temp_dir, "key.pem")
+    subprocess.run(
+        [
+            "openssl",
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            key_path,
+            "-out",
+            cert_path,
+            "-days",
+            "1",
+            "-subj",
+            "/CN=127.0.0.1",
+            "-addext",
+            "subjectAltName=IP:127.0.0.1,DNS:localhost",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    server_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server_ctx.load_cert_chain(certfile=cert_path, keyfile=key_path)
+    client_ctx = ssl.create_default_context(cafile=cert_path)
+    return server_ctx, client_ctx
+
+
+class _ThreadingHTTPSServer(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        handler_cls: type[http.server.BaseHTTPRequestHandler],
+        ssl_context: ssl.SSLContext,
+        *,
+        should_send_close_notify: Callable[[], bool] | None = None,
+        on_connection_closed: Callable[[], None] | None = None,
+    ) -> None:
+        self._ssl_context = ssl_context
+        self._should_send_close_notify = should_send_close_notify
+        self._on_connection_closed = on_connection_closed
+        super().__init__(server_address, handler_cls)
+        self.socket = self._ssl_context.wrap_socket(self.socket, server_side=True)
+
+    def shutdown_request(self, request) -> None:
+        try:
+            if (
+                self._should_send_close_notify is not None
+                and self._should_send_close_notify()
+                and isinstance(request, ssl.SSLSocket)
+            ):
+                with contextlib.suppress(ssl.SSLWantReadError, OSError):
+                    request.settimeout(0)
+                    request.unwrap()
+            super().shutdown_request(request)
+        finally:
+            if self._on_connection_closed is not None:
+                self._on_connection_closed()
+
+
+def start_tls_server(
+    handler_cls: type[http.server.BaseHTTPRequestHandler],
+    server_ctx: ssl.SSLContext,
+    *,
+    should_send_close_notify: Callable[[], bool] | None = None,
+    on_connection_closed: Callable[[], None] | None = None,
+):
+    server = _ThreadingHTTPSServer(
+        ("127.0.0.1", 0),
+        handler_cls,
+        server_ctx,
+        should_send_close_notify=should_send_close_notify,
+        on_connection_closed=on_connection_closed,
+    )
+    thread = threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True
+    )
+    thread.start()
+    return server, server.server_address[1]
 
 
 class _NoFullReadFile:
@@ -392,10 +482,16 @@ class KeepAlivePoolTests(unittest.TestCase):
         key_b = ("https", "api.spicyapi.ai", 443, id(ctx_b), None)
         self.assertNotEqual(key_a, key_b)
 
+        client_sock, peer_sock = socket.socketpair()
+        self.addCleanup(client_sock.close)
+        self.addCleanup(peer_sock.close)
+
         fake_conn = http.client.HTTPSConnection("api.spicyapi.ai", 443, context=ctx_a)
-        # Simulate a live socket handle on fake_conn so _checkin accepts it.
+        # Simulate a live, idle SSL socket backed by a real fd so staleness probing treats it as
+        # healthy.
         fake_sock = mock.Mock(spec=ssl.SSLSocket)
-        fake_sock.fileno.return_value = 99
+        fake_sock.fileno.return_value = client_sock.fileno()
+        fake_sock.pending.return_value = 0
         fake_conn.sock = fake_sock
         pool._checkin(key_a, fake_conn, pool._generation)
         self.assertEqual(pool.idle_count(), 1)
@@ -490,6 +586,270 @@ class KeepAlivePoolTests(unittest.TestCase):
             self.assertEqual(status, 200)
 
         self.assertEqual(pool.idle_count(), 2)
+
+    def test_max_idle_total_evicting_own_bucket_preserves_checkin_and_idle_count(self):
+        clock = [0.0]
+        pool = client_module._HTTPConnectionPool(
+            max_idle_per_host=2,
+            max_idle_total=2,
+            monotonic=lambda: clock[0],
+        )
+        self.addCleanup(pool.close)
+
+        def make_live_conn(host: str) -> http.client.HTTPConnection:
+            client_sock, peer_sock = socket.socketpair()
+            self.addCleanup(client_sock.close)
+            self.addCleanup(peer_sock.close)
+            conn = http.client.HTTPConnection(host, 80, timeout=5.0)
+            conn.sock = client_sock
+            return conn
+
+        key_a = ("http", "host-a.example", 80, 0, None)
+        key_b = ("http", "host-b.example", 80, 0, None)
+        conn_a1 = make_live_conn("host-a.example")
+        conn_b1 = make_live_conn("host-b.example")
+        conn_a2 = make_live_conn("host-a.example")
+
+        clock[0] = 1.0
+        pool._checkin(key_a, conn_a1, pool._generation)
+        clock[0] = 2.0
+        pool._checkin(key_b, conn_b1, pool._generation)
+        # Global idle limit is reached and the oldest entry across all hosts lives in key_a's
+        # own single-item bucket. Evicting it deletes key_a from _idle; conn_a2 must still be
+        # stored in a live bucket under key_a rather than appended to the orphaned deque.
+        clock[0] = 3.0
+        pool._checkin(key_a, conn_a2, pool._generation)
+
+        self.assertIsNone(conn_a1.sock)
+        actual_idle = sum(len(bucket) for bucket in pool._idle.values())
+        self.assertEqual(pool.idle_count(), 2)
+        self.assertEqual(actual_idle, pool.idle_count())
+        self.assertIn(key_a, pool._idle)
+        self.assertEqual(len(pool._idle[key_a]), 1)
+
+        checked_a, reused_a, _ = pool._checkout(
+            key_a, "http", "host-a.example", 80, 5.0, None, None
+        )
+        self.assertTrue(reused_a)
+        self.assertIs(checked_a, conn_a2)
+        self.assertEqual(pool.idle_count(), 1)
+        self.assertEqual(sum(len(bucket) for bucket in pool._idle.values()), 1)
+
+        checked_b, reused_b, _ = pool._checkout(
+            key_b, "http", "host-b.example", 80, 5.0, None, None
+        )
+        self.assertTrue(reused_b)
+        self.assertIs(checked_b, conn_b1)
+        self.assertEqual(pool.idle_count(), 0)
+        self.assertEqual(sum(len(bucket) for bucket in pool._idle.values()), 0)
+
+    def test_tls_stale_idle_connection_recovers_for_non_idempotent_quote_task(self):
+        tempdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tempdir.cleanup)
+        server_ctx, client_ctx = create_loopback_tls_contexts(tempdir.name)
+
+        lock = threading.Lock()
+        client_ports: list[int] = []
+        close_count = 0
+        closed_event = threading.Event()
+
+        def next_close_notify() -> bool:
+            nonlocal close_count
+            with lock:
+                close_count += 1
+                # Alternate graceful TLS close_notify and abrupt TCP close so both EOF paths are
+                # exercised against a real TLS server.
+                return close_count % 2 == 1
+
+        class ClosingTLSQuoteHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                if length:
+                    self.rfile.read(length)
+                with lock:
+                    client_ports.append(self.client_address[1])
+                    n = len(client_ports)
+                body = json.dumps({
+                    "code": 200,
+                    "msg": "success",
+                    "data": {"quoteId": f"q-tls-{n}", "estimatedCost": "0.10"},
+                }).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                self.wfile.flush()
+                # Close the idle TLS connection after every response without sending
+                # Connection: close, so the client pools the socket and must detect staleness
+                # before issuing the next non-idempotent POST.
+                self.close_connection = True
+
+            def log_message(self, *args):
+                pass
+
+        server, port = start_tls_server(
+            ClosingTLSQuoteHandler,
+            server_ctx,
+            should_send_close_notify=next_close_notify,
+            on_connection_closed=closed_event.set,
+        )
+        self.addCleanup(stop_server, server)
+
+        with client_module.SpicyClient(
+            "test-key",
+            base_url=f"https://127.0.0.1:{port}/api/v1",
+            max_retries=0,
+        ) as client:
+            client._pool._ssl_context = client_ctx
+            quotes = []
+            for idx in range(4):
+                closed_event.clear()
+                quote = client.quote_task(
+                    model="provider/model",
+                    input_data={"prompt": f"tls-stale-{idx}"},
+                )
+                quotes.append(quote["quoteId"])
+                self.assertTrue(closed_event.wait(timeout=2.0))
+                time.sleep(0.02)
+
+        self.assertEqual(quotes, ["q-tls-1", "q-tls-2", "q-tls-3", "q-tls-4"])
+        self.assertEqual(len(client_ports), 4)
+        self.assertEqual(len(set(client_ports)), 4)
+
+    def test_tls_keep_alive_reuses_single_socket_across_requests(self):
+        tempdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tempdir.cleanup)
+        server_ctx, client_ctx = create_loopback_tls_contexts(tempdir.name)
+
+        lock = threading.Lock()
+        client_ports: list[int] = []
+
+        class KeepAliveTLSQuoteHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                if length:
+                    self.rfile.read(length)
+                with lock:
+                    client_ports.append(self.client_address[1])
+                    n = len(client_ports)
+                body = json.dumps({
+                    "code": 200,
+                    "msg": "success",
+                    "data": {"quoteId": f"q-ka-{n}", "estimatedCost": "0.10"},
+                }).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        server, port = start_tls_server(KeepAliveTLSQuoteHandler, server_ctx)
+        self.addCleanup(stop_server, server)
+
+        with client_module.SpicyClient(
+            "test-key",
+            base_url=f"https://127.0.0.1:{port}/api/v1",
+            max_retries=0,
+        ) as client:
+            client._pool._ssl_context = client_ctx
+            for idx in range(4):
+                quote = client.quote_task(
+                    model="provider/model",
+                    input_data={"prompt": f"tls-ka-{idx}"},
+                )
+                self.assertEqual(quote["quoteId"], f"q-ka-{idx + 1}")
+                # Pause briefly after the first request so any TLS 1.3 NewSessionTicket arrives
+                # before the next stale check probes the idle SSLSocket.
+                if idx == 0:
+                    time.sleep(0.02)
+            self.assertEqual(client._pool.idle_count(), 1)
+
+        self.assertEqual(client._pool.idle_count(), 0)
+        self.assertEqual(len(client_ports), 4)
+        self.assertEqual(len(set(client_ports)), 1)
+
+    def test_is_connection_stale_probes_ssl_socket_and_restores_timeout(self):
+        client_sock, peer_sock = socket.socketpair()
+        self.addCleanup(client_sock.close)
+        self.addCleanup(peer_sock.close)
+
+        def make_ssl_conn(
+            *,
+            pending: int = 0,
+            recv_return: bytes = b"",
+            recv_side_effect: Exception | None = None,
+            timeout: float = 12.5,
+        ):
+            fake_sock = mock.Mock(spec=ssl.SSLSocket)
+            fake_sock.fileno.return_value = client_sock.fileno()
+            fake_sock.pending.return_value = pending
+            fake_sock.gettimeout.return_value = timeout
+            if recv_side_effect is not None:
+                fake_sock.recv.side_effect = recv_side_effect
+            else:
+                fake_sock.recv.return_value = recv_return
+            conn = http.client.HTTPSConnection("api.spicyapi.ai", 443)
+            conn.sock = fake_sock
+            return conn, fake_sock
+
+        # Unreadable idle SSLSocket with no pending bytes -> healthy without touching recv/timeout.
+        conn_quiet, sock_quiet = make_ssl_conn(pending=0)
+        self.assertFalse(client_module._is_connection_stale(conn_quiet))
+        sock_quiet.recv.assert_not_called()
+        sock_quiet.settimeout.assert_not_called()
+
+        # Unreadable fd with buffered decrypted bytes in SSL -> still probed and marked stale.
+        conn_pending, sock_pending = make_ssl_conn(pending=1, recv_return=b"X")
+        self.assertTrue(client_module._is_connection_stale(conn_pending))
+        sock_pending.recv.assert_called_once_with(1)
+        self.assertEqual(
+            sock_pending.settimeout.call_args_list,
+            [mock.call(0), mock.call(12.5)],
+        )
+
+        # Make the underlying fd readable so every case below enters the non-blocking recv(1) probe.
+        peer_sock.sendall(b"x")
+
+        # TLS 1.3 NewSessionTicket consumed -> SSLWantReadError -> healthy and timeout restored.
+        conn_ticket, sock_ticket = make_ssl_conn(recv_side_effect=ssl.SSLWantReadError())
+        self.assertFalse(client_module._is_connection_stale(conn_ticket))
+        sock_ticket.recv.assert_called_once_with(1)
+        self.assertEqual(
+            sock_ticket.settimeout.call_args_list,
+            [mock.call(0), mock.call(12.5)],
+        )
+
+        # Clean TLS EOF -> stale and timeout restored.
+        conn_eof, sock_eof = make_ssl_conn(recv_return=b"")
+        self.assertTrue(client_module._is_connection_stale(conn_eof))
+        self.assertEqual(
+            sock_eof.settimeout.call_args_list,
+            [mock.call(0), mock.call(12.5)],
+        )
+
+        # Unsolicited application bytes -> stale and timeout restored.
+        conn_bytes, sock_bytes = make_ssl_conn(recv_return=b"H")
+        self.assertTrue(client_module._is_connection_stale(conn_bytes))
+        self.assertEqual(
+            sock_bytes.settimeout.call_args_list,
+            [mock.call(0), mock.call(12.5)],
+        )
+
+        # SSL/OS error during probe -> stale and timeout restored.
+        conn_err, sock_err = make_ssl_conn(recv_side_effect=ssl.SSLEOFError("eof"))
+        self.assertTrue(client_module._is_connection_stale(conn_err))
+        self.assertEqual(
+            sock_err.settimeout.call_args_list,
+            [mock.call(0), mock.call(12.5)],
+        )
 
 
 class ProxyAndRedirectTests(unittest.TestCase):

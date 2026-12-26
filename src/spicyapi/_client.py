@@ -405,6 +405,15 @@ def _close_quietly(conn: http.client.HTTPConnection) -> None:
         conn.close()
 
 
+def _socket_is_readable(sock: Any, fd: int) -> bool:
+    if hasattr(select, "poll"):
+        poller = select.poll()
+        poller.register(fd, select.POLLIN)
+        return bool(poller.poll(0))
+    readable, _, errored = select.select([sock], [], [sock], 0.0)
+    return bool(readable or errored)
+
+
 def _is_connection_stale(conn: http.client.HTTPConnection) -> bool:
     """Return True when an idle pooled connection is known to be closed or unusable."""
     sock = conn.sock
@@ -416,18 +425,30 @@ def _is_connection_stale(conn: http.client.HTTPConnection) -> bool:
         return True
     if fd < 0:
         return True
-    # TLS 1.3 servers can send post-handshake NewSessionTicket messages that make an idle
-    # SSLSocket readable while the HTTP connection is healthy. Only probe plain TCP sockets for
-    # unexpected readability (FIN/RST/unsolicited bytes); TLS stale sockets are recovered on use.
     if isinstance(sock, ssl.SSLSocket):
-        return False
+        try:
+            if not sock.pending() and not _socket_is_readable(sock, fd):
+                return False
+            previous = sock.gettimeout()
+        except (OSError, ValueError):
+            return True
+        # TLS 1.3 servers can send post-handshake NewSessionTicket messages that make an idle
+        # SSLSocket readable while the HTTP connection is healthy. A non-blocking recv(1) drains
+        # control frames and raises SSLWantReadError when the connection is still alive, whereas
+        # EOF (b""), unsolicited application bytes, or an error marks it stale.
+        try:
+            sock.settimeout(0)
+            sock.recv(1)
+            return True
+        except ssl.SSLWantReadError:
+            return False
+        except (OSError, ValueError):
+            return True
+        finally:
+            with contextlib.suppress(OSError):
+                sock.settimeout(previous)
     try:
-        if hasattr(select, "poll"):
-            poller = select.poll()
-            poller.register(fd, select.POLLIN)
-            return bool(poller.poll(0))
-        readable, _, errored = select.select([sock], [], [sock], 0.0)
-        return bool(readable or errored)
+        return _socket_is_readable(sock, fd)
     except (OSError, ValueError):
         return True
 
@@ -566,10 +587,13 @@ class _HTTPConnectionPool:
                 to_close.append(conn)
             else:
                 to_close.extend(self._evict_expired_locked(now))
-                bucket = self._idle.setdefault(key, deque())
-                while len(bucket) >= self._max_idle_per_host:
-                    to_close.append(bucket.popleft().conn)
-                    self._idle_count -= 1
+                existing = self._idle.get(key)
+                if existing is not None:
+                    while len(existing) >= self._max_idle_per_host:
+                        to_close.append(existing.popleft().conn)
+                        self._idle_count -= 1
+                    if not existing:
+                        del self._idle[key]
                 while self._idle_count >= self._max_idle_total:
                     oldest_key: _PoolKey | None = None
                     oldest_ts = math.inf
@@ -584,6 +608,7 @@ class _HTTPConnectionPool:
                     self._idle_count -= 1
                     if not oldest_bucket:
                         del self._idle[oldest_key]
+                bucket = self._idle.setdefault(key, deque())
                 bucket.append(_IdleConnection(conn=conn, last_used=now))
                 self._idle_count += 1
         for dropped in to_close:
@@ -763,10 +788,15 @@ class _HTTPConnectionPool:
                                 f"response body exceeded the local {MAX_RESPONSE_BYTES}-byte "
                                 "ceiling; refusing to buffer an unbounded response"
                             )
+                def _refresh_read_timeout(
+                    _conn: http.client.HTTPConnection = conn,
+                ) -> None:
+                    _set_remaining_timeout(_conn, deadline)
+
                 raw_body = _read_capped(
                     response,
                     MAX_RESPONSE_BYTES,
-                    before_read=lambda _c=conn: _set_remaining_timeout(_c, deadline),
+                    before_read=_refresh_read_timeout,
                 )
                 can_reuse = (
                     not response.will_close
