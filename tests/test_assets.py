@@ -128,7 +128,7 @@ def contract_enum(anchor: str, field: str) -> set[str]:
     text = (ROOT / "contracts" / "openapi.yaml").read_text(encoding="utf-8")
     start = text.index(anchor)
     field_at = text.index(field, start)
-    match = re.search(r"enum:\s*\[([^\]]+)\]", text[field_at : field_at + 600])
+    match = re.search(r"enum:\s*\[([^\]]+)\]", text[field_at : field_at + 2000])
     assert match, f"no enum for {field!r} after {anchor!r}"
     return {value.strip().strip("'\"") for value in match.group(1).split(",")}
 
@@ -621,9 +621,34 @@ class ReasonTests(unittest.TestCase):
     def test_the_exported_constants_match_the_pinned_contract(self):
         # The same comparison scripts/check_contract.py makes against the published contract, run
         # here against the pinned copy so it needs no network.
+        non_asset_reasons = frozenset({
+            "adult_confirmation_required",
+            "checkout_expires_on_its_own",
+            "checkout_not_cancelable",
+            "connector_cap_exceeded",
+            "connector_cap_required",
+            "custom_lora_disabled",
+            "mcp_account_not_allowed",
+            "minor_safety",
+            "public_figure",
+            "real_people_attestation_required",
+            "real_person_rejected",
+            "region_model_unavailable",
+            "safety_policy_blocked",
+            "safety_review_required",
+            "subject_swap_disabled",
+            "uk_prohibited",
+            "unsupported_combination",
+            "unverified_cap_exceeded",
+        })
+        self.assertTrue(set(client_module.ASSET_ERROR_REASONS).isdisjoint(non_asset_reasons))
         self.assertEqual(
-            set(client_module.ASSET_ERROR_REASONS),
+            set(client_module.ASSET_ERROR_REASONS) | non_asset_reasons,
             contract_enum("    ErrorEnvelope:", "                reason:"),
+        )
+        self.assertEqual(
+            set(client_module.UPLOAD_CONTENT_TYPES),
+            contract_enum("    UploadURLRequest:", "contentType:"),
         )
         self.assertEqual(
             set(client_module.ASSET_SORTS),
@@ -824,6 +849,29 @@ class UploadAndSaveTests(unittest.TestCase):
 
         # The pinned contract lists the type, so the local allow-list is not ahead of the server.
         self.assertIn(lora, contract_enum("    UploadURLRequest:", "contentType:"))
+
+    def test_3d_models_upload_up_to_90_mib(self):
+        cases = {
+            "/tmp/mesh.glb": "model/gltf-binary",
+            "CHAR.FBX": "model/x-fbx",
+            "prop.obj": "model/obj",
+            "part.STL": "model/stl",
+        }
+        limit = 90 * 1024 * 1024
+        contract_types = contract_enum("    UploadURLRequest:", "contentType:")
+        for path, mime in cases.items():
+            with self.subTest(path=path):
+                self.assertEqual(client_module.content_type_for_path(path), mime)
+                self.assertIn(mime, client_module.UPLOAD_CONTENT_TYPES)
+                self.assertIn(mime, contract_types)
+                self.assertEqual(client_module.max_upload_bytes(mime), limit)
+                transport = Transport([ok({**UPLOAD_TICKET, "maxBytes": limit})])
+                client = make_client(transport)
+                client.create_upload_url(content_type=mime, byte_count=limit)
+                self.assertEqual(transport.calls[0]["body"], {"contentType": mime, "bytes": limit})
+                with self.assertRaises(ValueError):
+                    client.create_upload_url(content_type=mime, byte_count=limit + 1)
+                self.assertEqual(len(transport.calls), 1)
 
 
 class NamespaceTests(unittest.TestCase):

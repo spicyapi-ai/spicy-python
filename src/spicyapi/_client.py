@@ -114,14 +114,26 @@ DOCUMENT_CONTENT_TYPES = frozenset({
 # LoRA weights, for ``loras[].path``: a ``.safetensors`` file, and commit checks that it is
 # complete. The contract names no narrower type for it, so it travels as application/octet-stream.
 LORA_CONTENT_TYPES = frozenset({"application/octet-stream"})
+# 3D models for retexture, rig, animate and convert endpoints (``mesh_url``), up to 90 MiB.
+MODEL_3D_CONTENT_TYPES = frozenset({
+    "model/gltf-binary",
+    "model/x-fbx",
+    "model/obj",
+    "model/stl",
+})
 UPLOAD_CONTENT_TYPES = (
-    IMAGE_CONTENT_TYPES | AUDIO_VIDEO_CONTENT_TYPES | DOCUMENT_CONTENT_TYPES | LORA_CONTENT_TYPES
+    IMAGE_CONTENT_TYPES
+    | AUDIO_VIDEO_CONTENT_TYPES
+    | DOCUMENT_CONTENT_TYPES
+    | LORA_CONTENT_TYPES
+    | MODEL_3D_CONTENT_TYPES
 )
 MAX_IMAGE_UPLOAD_BYTES = 10 * 1024 * 1024
-# Documents share the audio and video ceiling: a PDF or a slide deck with pictures in it is often
-# larger than any single image, and the platform signs both against the same 90 MiB line.
+# Documents and 3D models share the audio and video ceiling: a PDF, slide deck or mesh is often
+# larger than any single image, and the platform signs them against the same 90 MiB line.
 MAX_AUDIO_VIDEO_UPLOAD_BYTES = 90 * 1024 * 1024
 MAX_DOCUMENT_UPLOAD_BYTES = MAX_AUDIO_VIDEO_UPLOAD_BYTES
+MAX_MODEL_3D_UPLOAD_BYTES = MAX_AUDIO_VIDEO_UPLOAD_BYTES
 # LoRA weights have a ceiling of their own. A file this size can outlast the default ten-minute
 # upload timeout on an ordinary uplink, so raise upload_timeout_seconds for big ones; the ticket
 # itself stays valid for two hours.
@@ -129,7 +141,9 @@ MAX_LORA_UPLOAD_BYTES = 2 * 1024 * 1024 * 1024
 CONTENT_TYPE_BY_SUFFIX = {
     ".doc": "application/msword",
     ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ".fbx": "model/x-fbx",
     ".gif": "image/gif",
+    ".glb": "model/gltf-binary",
     ".jpeg": "image/jpeg",
     ".jpg": "image/jpeg",
     ".key": "application/vnd.apple.keynote",
@@ -138,12 +152,14 @@ CONTENT_TYPE_BY_SUFFIX = {
     ".mp3": "audio/mpeg",
     ".mp4": "video/mp4",
     ".numbers": "application/vnd.apple.numbers",
+    ".obj": "model/obj",
     ".pages": "application/vnd.apple.pages",
     ".pdf": "application/pdf",
     ".png": "image/png",
     ".ppt": "application/vnd.ms-powerpoint",
     ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
     ".safetensors": "application/octet-stream",
+    ".stl": "model/stl",
     ".txt": "text/plain",
     ".wav": "audio/wav",
     ".webm": "video/webm",
@@ -1103,6 +1119,8 @@ def max_upload_bytes(content_type: str) -> int:
         return MAX_IMAGE_UPLOAD_BYTES
     if content_type in DOCUMENT_CONTENT_TYPES:
         return MAX_DOCUMENT_UPLOAD_BYTES
+    if content_type in MODEL_3D_CONTENT_TYPES:
+        return MAX_MODEL_3D_UPLOAD_BYTES
     if content_type in LORA_CONTENT_TYPES:
         return MAX_LORA_UPLOAD_BYTES
     return MAX_AUDIO_VIDEO_UPLOAD_BYTES
