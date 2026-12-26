@@ -22,18 +22,28 @@ use it without constructing a client.
 from __future__ import annotations
 
 import base64
+import contextlib
+import datetime
+import email.utils
 import hashlib
 import hmac
+import http.client
 import json
+import math
 import os
 import random
+import select
+import ssl
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+import weakref
+from collections import deque
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from typing import Any
+from typing import Any, NamedTuple
 
 API_BASE_URL = "https://api.spicyapi.ai/api/v1"
 REQUEST_TIMEOUT_SECONDS = 30.0
@@ -53,6 +63,26 @@ __version__ = "0.3.1"
 # Local ceiling on response bodies. See _read_capped: this number is ours, not the contract's.
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 _READ_CHUNK = 64 * 1024
+# Chunk size for streaming file uploads onto the socket so large uploads (up to 2 GiB LoRA
+# weights) never buffer the full file in memory.
+_UPLOAD_CHUNK = 256 * 1024
+
+_POOL_MAX_IDLE_PER_HOST = 8
+_POOL_MAX_IDLE_TOTAL = 32
+_POOL_IDLE_TIMEOUT_SECONDS = 60.0
+_MAX_REDIRECTS = 10
+_MAX_REDIRECT_REPEATS = 4
+_IDEMPOTENT_METHODS = frozenset({"GET", "HEAD", "PUT", "DELETE", "OPTIONS"})
+_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+_STALE_CONNECTION_ERRORS = (
+    http.client.RemoteDisconnected,
+    ConnectionResetError,
+    ConnectionAbortedError,
+    BrokenPipeError,
+    http.client.BadStatusLine,
+    ssl.SSLEOFError,
+    ssl.SSLZeroReturnError,
+)
 
 RETRYABLE_HTTP = frozenset({408, 429, 500, 502, 503, 504})
 RETRYABLE_CODES = frozenset({429, 500, 50301})
@@ -262,7 +292,12 @@ class SpicyWebhookError(ValueError):
         self.reason = reason
 
 
-def _read_capped(stream: Any, limit: int = MAX_RESPONSE_BYTES) -> bytes:
+def _read_capped(
+    stream: Any,
+    limit: int = MAX_RESPONSE_BYTES,
+    *,
+    before_read: Callable[[], None] | None = None,
+) -> bytes:
     """Read at most ``limit`` bytes, raising instead of reading on forever.
 
     ``read()`` takes whatever the other end cares to send. A broken intermediary, or a hijacked
@@ -277,6 +312,8 @@ def _read_capped(stream: Any, limit: int = MAX_RESPONSE_BYTES) -> bytes:
     chunks: list[bytes] = []
     read = 0
     while True:
+        if before_read is not None:
+            before_read()
         chunk = stream.read(_READ_CHUNK)
         if not chunk:
             break
@@ -290,19 +327,579 @@ def _read_capped(stream: Any, limit: int = MAX_RESPONSE_BYTES) -> bytes:
     return b"".join(chunks)
 
 
-def _urllib_transport(
-    method: str,
-    url: str,
-    headers: Mapping[str, str],
-    body: bytes | None,
-    timeout: float,
-) -> TransportResult:
-    request = urllib.request.Request(url, data=body, headers=dict(headers), method=method)
+def _read_exact_bytes(stream: Any, expected_size: int) -> bytes:
+    """Read ``expected_size`` bytes in bounded chunks for custom transports expecting ``bytes``."""
+    chunks: list[bytes] = []
+    remaining = expected_size
+    while remaining > 0:
+        chunk = stream.read(min(_UPLOAD_CHUNK, remaining))
+        if not chunk:
+            raise SpicyUploadError(
+                f"file shrank while uploading: expected {expected_size} bytes, "
+                f"read {expected_size - remaining}"
+            )
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
+
+
+class _ProxyConfig(NamedTuple):
+    scheme: str
+    host: str
+    port: int
+    auth_header: str | None
+
+
+_PoolKey = tuple[str, str, int, int, _ProxyConfig | None]
+
+
+class _IdleConnection(NamedTuple):
+    conn: http.client.HTTPConnection
+    last_used: float
+
+
+def _format_host_port(host: str, port: int, scheme: str) -> str:
+    formatted_host = f"[{host}]" if ":" in host else host
+    default_port = 443 if scheme == "https" else 80
+    return formatted_host if port == default_port else f"{formatted_host}:{port}"
+
+
+def _parse_proxy_url(raw: str) -> _ProxyConfig | None:
+    value = raw.strip()
+    if not value:
+        return None
+    if "://" not in value:
+        value = f"http://{value}"
+    parsed = urllib.parse.urlsplit(value)
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https") or not parsed.hostname:
+        return None
+    port = parsed.port or (443 if scheme == "https" else 80)
+    auth_header: str | None = None
+    if parsed.username is not None or parsed.password is not None:
+        user = urllib.parse.unquote(parsed.username or "")
+        password = urllib.parse.unquote(parsed.password or "")
+        token = base64.b64encode(f"{user}:{password}".encode()).decode("ascii")
+        auth_header = f"Basic {token}"
+    return _ProxyConfig(scheme=scheme, host=parsed.hostname, port=port, auth_header=auth_header)
+
+
+def _resolve_proxy(scheme: str, host: str, port: int) -> _ProxyConfig | None:
+    proxies = urllib.request.getproxies()
+    if not proxies:
+        return None
+    host_port = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+    if urllib.request.proxy_bypass(host) or urllib.request.proxy_bypass(host_port):
+        return None
+    raw = proxies.get(scheme)
+    if raw:
+        return _parse_proxy_url(raw)
+    raw_all = proxies.get("all")
+    if raw_all:
+        return _parse_proxy_url(raw_all)
+    return None
+
+
+def _close_quietly(conn: http.client.HTTPConnection) -> None:
+    with contextlib.suppress(OSError):
+        conn.close()
+
+
+def _is_connection_stale(conn: http.client.HTTPConnection) -> bool:
+    """Return True when an idle pooled connection is known to be closed or unusable."""
+    sock = conn.sock
+    if sock is None:
+        return True
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            return response.status, dict(response.headers.items()), _read_capped(response)
-    except urllib.error.HTTPError as error:
-        return error.code, dict(error.headers.items()), _read_capped(error)
+        fd = sock.fileno()
+    except OSError:
+        return True
+    if fd < 0:
+        return True
+    # TLS 1.3 servers can send post-handshake NewSessionTicket messages that make an idle
+    # SSLSocket readable while the HTTP connection is healthy. Only probe plain TCP sockets for
+    # unexpected readability (FIN/RST/unsolicited bytes); TLS stale sockets are recovered on use.
+    if isinstance(sock, ssl.SSLSocket):
+        return False
+    try:
+        if hasattr(select, "poll"):
+            poller = select.poll()
+            poller.register(fd, select.POLLIN)
+            return bool(poller.poll(0))
+        readable, _, errored = select.select([sock], [], [sock], 0.0)
+        return bool(readable or errored)
+    except (OSError, ValueError):
+        return True
+
+
+def _set_remaining_timeout(conn: http.client.HTTPConnection, deadline: float) -> float:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("request timed out")
+    conn.timeout = remaining
+    if conn.sock is not None:
+        conn.sock.settimeout(remaining)
+    return remaining
+
+
+class _HTTPConnectionPool:
+    """Thread-safe HTTP/1.1 Keep-Alive connection pool built on ``http.client``.
+
+    Connections are bucketed by ``(scheme, host, port, ssl_context_id, proxy)`` so repeated API
+    calls reuse TCP and TLS sessions instead of paying a full handshake on every request.
+    """
+
+    def __init__(
+        self,
+        *,
+        max_idle_per_host: int = _POOL_MAX_IDLE_PER_HOST,
+        max_idle_total: int = _POOL_MAX_IDLE_TOTAL,
+        idle_timeout_seconds: float = _POOL_IDLE_TIMEOUT_SECONDS,
+        ssl_context: ssl.SSLContext | None = None,
+        monotonic: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._max_idle_per_host = max(1, max_idle_per_host)
+        self._max_idle_total = max(1, max_idle_total)
+        self._idle_timeout_seconds = max(0.0, idle_timeout_seconds)
+        self._ssl_context = ssl_context
+        self._monotonic = monotonic
+        self._lock = threading.Lock()
+        self._idle: dict[_PoolKey, deque[_IdleConnection]] = {}
+        self._idle_count = 0
+        self._closed = False
+        self._generation = 0
+
+    def _get_ssl_context(self) -> ssl.SSLContext:
+        if self._ssl_context is None:
+            with self._lock:
+                if self._ssl_context is None:
+                    self._ssl_context = ssl.create_default_context()
+        return self._ssl_context
+
+    def _evict_expired_locked(self, now: float) -> list[http.client.HTTPConnection]:
+        to_close: list[http.client.HTTPConnection] = []
+        empty_keys: list[_PoolKey] = []
+        for key, bucket in self._idle.items():
+            while bucket and (now - bucket[0].last_used) > self._idle_timeout_seconds:
+                to_close.append(bucket.popleft().conn)
+                self._idle_count -= 1
+            if not bucket:
+                empty_keys.append(key)
+        for key in empty_keys:
+            del self._idle[key]
+        return to_close
+
+    def _new_connection(
+        self,
+        scheme: str,
+        host: str,
+        port: int,
+        timeout: float,
+        ssl_context: ssl.SSLContext | None,
+        proxy: _ProxyConfig | None,
+    ) -> http.client.HTTPConnection:
+        if proxy is not None:
+            if scheme == "https":
+                conn: http.client.HTTPConnection = http.client.HTTPSConnection(
+                    proxy.host,
+                    proxy.port,
+                    timeout=timeout,
+                    context=ssl_context,
+                )
+                tunnel_headers = (
+                    {"Proxy-Authorization": proxy.auth_header} if proxy.auth_header else None
+                )
+                conn.set_tunnel(host, port, headers=tunnel_headers)
+                return conn
+            if proxy.scheme == "https":
+                return http.client.HTTPSConnection(
+                    proxy.host,
+                    proxy.port,
+                    timeout=timeout,
+                    context=ssl_context,
+                )
+            return http.client.HTTPConnection(proxy.host, proxy.port, timeout=timeout)
+        if scheme == "https":
+            return http.client.HTTPSConnection(host, port, timeout=timeout, context=ssl_context)
+        return http.client.HTTPConnection(host, port, timeout=timeout)
+
+    def _checkout(
+        self,
+        key: _PoolKey,
+        scheme: str,
+        host: str,
+        port: int,
+        timeout: float,
+        ssl_context: ssl.SSLContext | None,
+        proxy: _ProxyConfig | None,
+    ) -> tuple[http.client.HTTPConnection, bool, int]:
+        now = self._monotonic()
+        stale_to_close: list[http.client.HTTPConnection] = []
+        conn: http.client.HTTPConnection | None = None
+        with self._lock:
+            generation = self._generation
+            stale_to_close.extend(self._evict_expired_locked(now))
+            if not self._closed:
+                bucket = self._idle.get(key)
+                while bucket:
+                    candidate = bucket.pop().conn
+                    self._idle_count -= 1
+                    if not bucket:
+                        del self._idle[key]
+                    if _is_connection_stale(candidate):
+                        stale_to_close.append(candidate)
+                        continue
+                    conn = candidate
+                    break
+        for dead in stale_to_close:
+            _close_quietly(dead)
+        if conn is not None:
+            return conn, True, generation
+        fresh = self._new_connection(scheme, host, port, timeout, ssl_context, proxy)
+        return fresh, False, generation
+
+    def _checkin(self, key: _PoolKey, conn: http.client.HTTPConnection, generation: int) -> None:
+        now = self._monotonic()
+        to_close: list[http.client.HTTPConnection] = []
+        with self._lock:
+            if self._closed or generation != self._generation or conn.sock is None:
+                to_close.append(conn)
+            else:
+                to_close.extend(self._evict_expired_locked(now))
+                bucket = self._idle.setdefault(key, deque())
+                while len(bucket) >= self._max_idle_per_host:
+                    to_close.append(bucket.popleft().conn)
+                    self._idle_count -= 1
+                while self._idle_count >= self._max_idle_total:
+                    oldest_key: _PoolKey | None = None
+                    oldest_ts = math.inf
+                    for k, entries in self._idle.items():
+                        if entries and entries[0].last_used < oldest_ts:
+                            oldest_ts = entries[0].last_used
+                            oldest_key = k
+                    if oldest_key is None:
+                        break
+                    oldest_bucket = self._idle[oldest_key]
+                    to_close.append(oldest_bucket.popleft().conn)
+                    self._idle_count -= 1
+                    if not oldest_bucket:
+                        del self._idle[oldest_key]
+                bucket.append(_IdleConnection(conn=conn, last_used=now))
+                self._idle_count += 1
+        for dropped in to_close:
+            _close_quietly(dropped)
+
+    def close(self) -> None:
+        """Close all idle connections and prevent checked-out ones from re-entering the pool."""
+        with self._lock:
+            self._closed = True
+            self._generation += 1
+            to_close = [entry.conn for bucket in self._idle.values() for entry in bucket]
+            self._idle.clear()
+            self._idle_count = 0
+        for conn in to_close:
+            _close_quietly(conn)
+
+    def idle_count(self) -> int:
+        with self._lock:
+            return self._idle_count
+
+    def request(
+        self,
+        method: str,
+        url: str,
+        headers: Mapping[str, str],
+        body: bytes | None,
+        timeout: float,
+    ) -> TransportResult:
+        return self._send_with_redirects(
+            method=method,
+            url=url,
+            headers=headers,
+            body=body,
+            stream=None,
+            stream_length=None,
+            timeout=timeout,
+        )
+
+    def request_stream(
+        self,
+        method: str,
+        url: str,
+        headers: Mapping[str, str],
+        stream: Any,
+        content_length: int,
+        timeout: float,
+    ) -> TransportResult:
+        return self._send_with_redirects(
+            method=method,
+            url=url,
+            headers=headers,
+            body=None,
+            stream=stream,
+            stream_length=content_length,
+            timeout=timeout,
+        )
+
+    def _send_once(
+        self,
+        *,
+        method: str,
+        parsed: urllib.parse.SplitResult,
+        headers: Mapping[str, str],
+        body: bytes | None,
+        stream: Any | None,
+        stream_length: int | None,
+        stream_start_pos: int | None,
+        deadline: float,
+    ) -> TransportResult:
+        scheme = parsed.scheme.lower()
+        host = parsed.hostname or ""
+        port = parsed.port or (443 if scheme == "https" else 80)
+        proxy = _resolve_proxy(scheme, host, port)
+        need_tls = scheme == "https" or (proxy is not None and proxy.scheme == "https")
+        ssl_context = self._get_ssl_context() if need_tls else None
+        ssl_context_id = id(ssl_context) if ssl_context is not None else 0
+        key: _PoolKey = (scheme, host.lower(), port, ssl_context_id, proxy)
+
+        relative_target = parsed.path or "/"
+        if parsed.query:
+            relative_target = f"{relative_target}?{parsed.query}"
+        netloc = _format_host_port(host, port, scheme)
+        use_http_proxy_form = proxy is not None and scheme == "http"
+        target = f"{scheme}://{netloc}{relative_target}" if use_http_proxy_form else relative_target
+
+        has_host = _header(headers, "Host") is not None
+        has_content_length = _header(headers, "Content-Length") is not None
+        has_proxy_auth = _header(headers, "Proxy-Authorization") is not None
+        caller_wants_close = "close" in (_header(headers, "Connection") or "").lower()
+        idempotent = (
+            method in _IDEMPOTENT_METHODS or _header(headers, "Idempotency-Key") is not None
+        )
+
+        for attempt in range(2):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("request timed out")
+            if attempt == 0:
+                conn, reused, generation = self._checkout(
+                    key, scheme, host, port, remaining, ssl_context, proxy
+                )
+            else:
+                with self._lock:
+                    generation = self._generation
+                conn = self._new_connection(scheme, host, port, remaining, ssl_context, proxy)
+                reused = False
+
+            sent_on_wire = False
+            bytes_sent_from_stream = False
+            try:
+                _set_remaining_timeout(conn, deadline)
+                conn.putrequest(
+                    method,
+                    target,
+                    skip_host=has_host or use_http_proxy_form,
+                    skip_accept_encoding=True,
+                )
+                if use_http_proxy_form and not has_host:
+                    conn.putheader("Host", netloc)
+                for header_name, header_value in headers.items():
+                    conn.putheader(header_name, header_value)
+                if (
+                    use_http_proxy_form
+                    and proxy is not None
+                    and proxy.auth_header
+                    and not has_proxy_auth
+                ):
+                    conn.putheader("Proxy-Authorization", proxy.auth_header)
+                if not has_content_length:
+                    if body is not None:
+                        conn.putheader("Content-Length", str(len(body)))
+                    elif stream is not None and stream_length is not None:
+                        conn.putheader("Content-Length", str(stream_length))
+                    elif method in ("POST", "PUT", "PATCH"):
+                        conn.putheader("Content-Length", "0")
+
+                sent_on_wire = True
+                if body is not None:
+                    if len(body) <= _UPLOAD_CHUNK:
+                        conn.endheaders(body)
+                    else:
+                        conn.endheaders()
+                        view = memoryview(body)
+                        for offset in range(0, len(body), _UPLOAD_CHUNK):
+                            _set_remaining_timeout(conn, deadline)
+                            conn.send(view[offset : offset + _UPLOAD_CHUNK])
+                elif stream is not None and stream_length is not None:
+                    conn.endheaders()
+                    remaining_bytes = stream_length
+                    while remaining_bytes > 0:
+                        _set_remaining_timeout(conn, deadline)
+                        chunk = stream.read(min(_UPLOAD_CHUNK, remaining_bytes))
+                        if not chunk:
+                            raise SpicyUploadError(
+                                f"file shrank while uploading: expected {stream_length} bytes, "
+                                f"read {stream_length - remaining_bytes}"
+                            )
+                        bytes_sent_from_stream = True
+                        conn.send(chunk)
+                        remaining_bytes -= len(chunk)
+                else:
+                    conn.endheaders()
+
+                _set_remaining_timeout(conn, deadline)
+                response = conn.getresponse()
+                status = response.status
+                response_headers = dict(response.headers.items())
+                if method != "HEAD" and status not in (204, 304):
+                    raw_cl = response.getheader("Content-Length")
+                    if raw_cl is not None:
+                        try:
+                            declared_length = int(raw_cl.strip())
+                        except ValueError:
+                            declared_length = -1
+                        if declared_length > MAX_RESPONSE_BYTES:
+                            raise SpicyApiError(
+                                f"response body exceeded the local {MAX_RESPONSE_BYTES}-byte "
+                                "ceiling; refusing to buffer an unbounded response"
+                            )
+                raw_body = _read_capped(
+                    response,
+                    MAX_RESPONSE_BYTES,
+                    before_read=lambda _c=conn: _set_remaining_timeout(_c, deadline),
+                )
+                can_reuse = (
+                    not response.will_close
+                    and not caller_wants_close
+                    and response.isclosed()
+                    and conn.sock is not None
+                )
+                if can_reuse:
+                    self._checkin(key, conn, generation)
+                else:
+                    _close_quietly(conn)
+                return status, response_headers, raw_body
+            except _STALE_CONNECTION_ERRORS:
+                _close_quietly(conn)
+                can_replay_body = (
+                    stream is None or not bytes_sent_from_stream or stream_start_pos is not None
+                )
+                if reused and attempt == 0 and can_replay_body and (not sent_on_wire or idempotent):
+                    if (
+                        stream is not None
+                        and bytes_sent_from_stream
+                        and stream_start_pos is not None
+                    ):
+                        stream.seek(stream_start_pos)
+                    continue
+                raise
+            except BaseException:
+                _close_quietly(conn)
+                raise
+
+        raise AssertionError("connection pool retry loop exited unexpectedly")
+
+    def _send_with_redirects(
+        self,
+        *,
+        method: str,
+        url: str,
+        headers: Mapping[str, str],
+        body: bytes | None,
+        stream: Any | None,
+        stream_length: int | None,
+        timeout: float,
+    ) -> TransportResult:
+        deadline = time.monotonic() + timeout
+        stream_start_pos: int | None = None
+        if stream is not None:
+            try:
+                if stream.seekable():
+                    stream_start_pos = stream.tell()
+            except (OSError, AttributeError):
+                stream_start_pos = None
+
+        current_method = method.upper()
+        current_url = url
+        current_headers = dict(headers)
+        current_body = body
+        current_stream = stream
+        current_stream_length = stream_length
+        visited: dict[str, int] = {}
+        redirects = 0
+
+        while True:
+            parsed = urllib.parse.urlsplit(current_url)
+            scheme = parsed.scheme.lower()
+            if scheme not in ("http", "https") or not parsed.hostname:
+                raise ValueError(f"unsupported URL: {current_url!r}")
+            host = parsed.hostname
+            port = parsed.port or (443 if scheme == "https" else 80)
+
+            status, response_headers, raw_body = self._send_once(
+                method=current_method,
+                parsed=parsed,
+                headers=current_headers,
+                body=current_body,
+                stream=current_stream,
+                stream_length=current_stream_length,
+                stream_start_pos=stream_start_pos,
+                deadline=deadline,
+            )
+            if status not in _REDIRECT_STATUSES:
+                return status, response_headers, raw_body
+
+            location = _header(response_headers, "Location") or _header(response_headers, "URI")
+            if not location:
+                return status, response_headers, raw_body
+
+            stripped_loc = location.strip()
+            loc_parts = urllib.parse.urlsplit(stripped_loc)
+            if loc_parts.scheme.lower() not in ("", "http", "https"):
+                return status, response_headers, raw_body
+
+            next_url = urllib.parse.urljoin(current_url, stripped_loc.replace(" ", "%20"))
+            next_parts = urllib.parse.urlsplit(next_url)
+            next_scheme = next_parts.scheme.lower()
+            if next_scheme not in ("http", "https") or not next_parts.hostname:
+                return status, response_headers, raw_body
+
+            redirects += 1
+            visited[next_url] = visited.get(next_url, 0) + 1
+            if redirects > _MAX_REDIRECTS or visited[next_url] >= _MAX_REDIRECT_REPEATS:
+                return status, response_headers, raw_body
+
+            if status in (301, 302, 303):
+                if current_method not in ("GET", "HEAD", "POST"):
+                    return status, response_headers, raw_body
+                if status == 303 or current_method == "POST":
+                    current_method = "GET"
+                    current_body = None
+                    current_stream = None
+                    current_stream_length = None
+                    current_headers = {
+                        k: v
+                        for k, v in current_headers.items()
+                        if k.lower() not in ("content-length", "content-type")
+                    }
+            elif current_stream is not None:
+                if stream_start_pos is None:
+                    return status, response_headers, raw_body
+                current_stream.seek(stream_start_pos)
+
+            next_port = next_parts.port or (443 if next_scheme == "https" else 80)
+            same_origin = (
+                next_scheme == scheme
+                and next_parts.hostname.lower() == host.lower()
+                and next_port == port
+            )
+            drop_headers = {"host"}
+            if not same_origin:
+                drop_headers.update({"authorization", "cookie", "proxy-authorization"})
+            current_headers = {
+                k: v for k, v in current_headers.items() if k.lower() not in drop_headers
+            }
+            current_url = next_url
 
 
 def is_terminal(task: Mapping[str, Any]) -> bool:
@@ -367,14 +964,36 @@ def _user_agent() -> str:
     return f"spicyapi-python/{__version__}"
 
 
-def _parse_retry_after(value: str | None) -> float | None:
-    """Seconds from a Retry-After header, or None when it is absent or unusable."""
+def _parse_retry_after(
+    value: str | None,
+    *,
+    now: Callable[[], float] = time.time,
+) -> float | None:
+    """Seconds from a Retry-After header (delay-seconds or RFC 9110 HTTP-date),
+    or None when it is absent or unusable.
+    """
     if value is None:
         return None
-    try:
-        return max(0.0, float(value))
-    except ValueError:
+    stripped = value.strip()
+    if not stripped:
         return None
+    try:
+        seconds = float(stripped)
+    except ValueError:
+        pass
+    else:
+        if not math.isfinite(seconds):
+            return None
+        return max(0.0, seconds)
+    try:
+        target = email.utils.parsedate_to_datetime(stripped)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if target is None:
+        return None
+    if target.tzinfo is None:
+        target = target.replace(tzinfo=datetime.UTC)
+    return max(0.0, target.timestamp() - now())
 
 
 def output_text(task: Mapping[str, Any]) -> str | None:
@@ -1060,7 +1679,7 @@ class SpicyClient:
         api_key: str | None = None,
         *,
         base_url: str = API_BASE_URL,
-        transport: Transport = _urllib_transport,
+        transport: Transport | None = None,
         sleep: Callable[[float], None] = time.sleep,
         monotonic: Callable[[], float] = time.monotonic,
         random_value: Callable[[], float] = random.random,
@@ -1073,7 +1692,16 @@ class SpicyClient:
         if not self.api_key:
             raise ValueError("SPICY_API_KEY is required")
         self.base_url = _normalise_base_url(base_url)
-        self.transport = transport
+        self._pool: _HTTPConnectionPool | None = None
+        self._pool_transport: Transport | None = None
+        if transport is None:
+            pool = _HTTPConnectionPool(monotonic=monotonic)
+            self._pool = pool
+            self._pool_transport = pool.request
+            self.transport: Transport = pool.request
+            weakref.finalize(self, pool.close)
+        else:
+            self.transport = transport
         self.sleep = sleep
         self.monotonic = monotonic
         self.random_value = random_value
@@ -1082,6 +1710,20 @@ class SpicyClient:
         self.wait_timeout_seconds = wait_timeout_seconds
         self.max_retries = max_retries
         self.assets = SpicyAssets(self)
+
+    def close(self) -> None:
+        """Close any idle HTTP connections held by this client."""
+        if self._pool is not None:
+            self._pool.close()
+
+    def __enter__(self) -> SpicyClient:
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        self.close()
+
+    def _uses_pooled_transport(self) -> bool:
+        return self._pool is not None and self.transport == self._pool_transport
 
     # ── Models ────────────────────────────────────────────────────────────
 
@@ -1403,6 +2045,34 @@ class SpicyClient:
                 # reason carries the taskId. There is no signal here, so it has to be caught
                 # explicitly.
                 pass
+            except SpicyApiError as error:
+                # A single get_task call gives up early when Retry-After exceeds
+                # request_timeout_seconds, so the caller sees the real rate-limit error instead of
+                # a local request timeout. Inside wait_for_terminal the overall wait budget is
+                # much larger, so a retryable error whose Retry-After still fits inside the
+                # remaining wait budget should wait and keep polling rather than aborting.
+                retryable_error = error.code not in NON_RETRYABLE_CODES and (
+                    error.status in RETRYABLE_HTTP or error.code in RETRYABLE_CODES
+                )
+                server_wait = error.retry_after_seconds
+                remaining_after = deadline - self.monotonic()
+                if (
+                    not retryable_error
+                    or server_wait is None
+                    or server_wait > remaining_after - 1.0
+                ):
+                    raise
+                draw = self.random_value()
+                base_wait = interval * (0.8 + draw * 0.4)
+                server_jittered = server_wait * (1.0 + draw * 0.2) if server_wait > 0 else 0.0
+                delay = min(
+                    max(base_wait, server_jittered),
+                    max(server_wait, remaining_after - 1.0),
+                )
+                if delay > 0:
+                    self.sleep(delay)
+                interval = min(interval * 1.5, 15.0)
+                continue
             else:
                 state = task.get("state")
                 if state in TERMINAL_STATES and not self._has_pending_assets(task):
@@ -1507,19 +2177,44 @@ class SpicyClient:
     def upload_file(self, path: str, *, content_type: str | None = None) -> dict[str, Any]:
         """Upload a local file. The content type is inferred from its name.
 
-        The type and the size are settled before the file is read: rejecting an
-        unsupported or oversized file should not cost 90 MiB of memory first.
+        The type and the size are settled before the file is transferred, and
+        when using the default pooled HTTP transport the file is streamed in
+        chunks with an exact Content-Length instead of being buffered in memory.
         """
         resolved = content_type or content_type_for_path(path)
-        limit = max_upload_bytes(resolved)
-        size = os.path.getsize(path)
-        if size < 1 or size > limit:
+        if resolved not in UPLOAD_CONTENT_TYPES:
             raise ValueError(
-                f"{resolved} uploads must be between 1 and {limit} bytes, got {size}"
+                f"content_type must be one of {sorted(UPLOAD_CONTENT_TYPES)}, got {resolved!r}"
             )
+        limit = max_upload_bytes(resolved)
         with open(path, "rb") as handle:
-            data = handle.read()
-        return self.upload_bytes(data, content_type=resolved)
+            size = os.fstat(handle.fileno()).st_size
+            if size < 1 or size > limit:
+                raise ValueError(
+                    f"{resolved} uploads must be between 1 and {limit} bytes, got {size}"
+                )
+            ticket = self.create_upload_url(content_type=resolved, byte_count=size)
+            max_bytes = ticket.get("maxBytes")
+            if isinstance(max_bytes, int) and size > max_bytes:
+                raise SpicyUploadError(
+                    f"file of {size} bytes exceeds the ticket limit of {max_bytes} bytes",
+                    status=413,
+                )
+            upload_url = str(ticket["uploadUrl"])
+            upload_headers = dict(ticket.get("headers") or {})
+            upload_method = str(ticket.get("method") or "PUT")
+            if self._uses_pooled_transport():
+                self._put_stream(
+                    upload_url,
+                    upload_headers,
+                    handle,
+                    size,
+                    method=upload_method,
+                )
+            else:
+                data = _read_exact_bytes(handle, size)
+                self._put_bytes(upload_url, upload_headers, data, method=upload_method)
+        return self.commit_file(str(ticket["fileId"]))
 
     def create_download_url(self, task_id: str, key: str | None = None) -> dict[str, Any]:
         """Mint a fresh short-lived link to one of a task's outputs.
@@ -1586,11 +2281,56 @@ class SpicyClient:
         """
         try:
             status, _, _ = self.transport(method, url, headers, data, self.upload_timeout_seconds)
+        except SpicyUploadError:
+            raise
+        except SpicyApiError as error:
+            raise SpicyUploadError(
+                f"presigned upload failed: {error}", status=error.status
+            ) from error
         except TimeoutError as error:
             raise SpicyTimeoutError(
                 f"upload exceeded the local {self.upload_timeout_seconds}s timeout"
             ) from error
-        except (urllib.error.URLError, OSError) as error:
+        except (urllib.error.URLError, http.client.HTTPException, OSError) as error:
+            raise SpicyUploadError(f"presigned upload failed: {error}") from error
+        if not 200 <= status < 300:
+            raise SpicyUploadError(
+                f"presigned upload failed with HTTP {status}; the ticket headers must be sent "
+                "unchanged and the body must be exactly the declared number of bytes",
+                status=status,
+            )
+
+    def _put_stream(
+        self,
+        url: str,
+        headers: Mapping[str, str],
+        stream: Any,
+        content_length: int,
+        *,
+        method: str = "PUT",
+    ) -> None:
+        """Stream a file directly to object storage in chunks without buffering it in memory."""
+        assert self._pool is not None
+        try:
+            status, _, _ = self._pool.request_stream(
+                method,
+                url,
+                headers,
+                stream,
+                content_length,
+                self.upload_timeout_seconds,
+            )
+        except SpicyUploadError:
+            raise
+        except SpicyApiError as error:
+            raise SpicyUploadError(
+                f"presigned upload failed: {error}", status=error.status
+            ) from error
+        except TimeoutError as error:
+            raise SpicyTimeoutError(
+                f"upload exceeded the local {self.upload_timeout_seconds}s timeout"
+            ) from error
+        except (urllib.error.URLError, http.client.HTTPException, OSError) as error:
             raise SpicyUploadError(f"presigned upload failed: {error}") from error
         if not 200 <= status < 300:
             raise SpicyUploadError(
@@ -1652,7 +2392,7 @@ class SpicyClient:
                 raise SpicyTimeoutError(
                     f"request exceeded the local {timeout}s timeout"
                 ) from error
-            except (urllib.error.URLError, OSError) as error:
+            except (urllib.error.URLError, http.client.HTTPException, OSError) as error:
                 if retryable and attempt < self.max_retries:
                     self.sleep(min(
                         self._retry_delay(attempt),
@@ -1662,17 +2402,30 @@ class SpicyClient:
                 raise SpicyApiError(f"network request failed: {error}") from error
 
             retry_after = _parse_retry_after(_header(response_headers, "Retry-After"))
+            remaining_after = request_deadline - self.monotonic()
+            # When the server asks for a wait longer than this call has left, hand its error back
+            # rather than sleeping out the budget. Otherwise the caller gets "request exceeded the
+            # local timeout" in place of what the server actually said - and for the asset
+            # library's daily limit (429 with Retry-After until 00:00 UTC) that would bury the
+            # reason, the Retry-After and the request_id under a timeout that never happened.
+            outlasts_budget = retry_after is not None and retry_after >= remaining_after
             try:
                 envelope = json.loads(raw)
             except (json.JSONDecodeError, UnicodeDecodeError) as error:
-                if retryable and attempt < self.max_retries and status in RETRYABLE_HTTP:
-                    self.sleep(min(
-                        self._retry_delay(attempt, _header(response_headers, "Retry-After")),
-                        max(0.0, request_deadline - self.monotonic()),
-                    ))
+                if (
+                    retryable
+                    and attempt < self.max_retries
+                    and status in RETRYABLE_HTTP
+                    and not outlasts_budget
+                ):
+                    self.sleep(
+                        self._bounded_retry_sleep(attempt, retry_after, remaining_after)
+                    )
                     continue
                 raise SpicyApiError(
-                    "response was not valid JSON", status=status
+                    "response was not valid JSON",
+                    status=status,
+                    retry_after_seconds=retry_after,
                 ) from error
 
             code = envelope.get("code") if isinstance(envelope, dict) else None
@@ -1685,14 +2438,6 @@ class SpicyClient:
             resend_helps = code not in NON_RETRYABLE_CODES and (
                 status in RETRYABLE_HTTP or code in RETRYABLE_CODES
             )
-            # When the server asks for a wait longer than this call has left, hand its error back
-            # rather than sleeping out the budget. Otherwise the caller gets "request exceeded the
-            # local timeout" in place of what the server actually said - and for the asset
-            # library's daily limit (429 with Retry-After until 00:00 UTC) that would bury the
-            # reason, the Retry-After and the request_id under a timeout that never happened.
-            outlasts_budget = (
-                retry_after is not None and retry_after > request_deadline - self.monotonic()
-            )
             if (
                 failed
                 and retryable
@@ -1700,10 +2445,9 @@ class SpicyClient:
                 and not outlasts_budget
                 and attempt < self.max_retries
             ):
-                self.sleep(min(
-                    self._retry_delay(attempt, _header(response_headers, "Retry-After")),
-                    max(0.0, request_deadline - self.monotonic()),
-                ))
+                self.sleep(
+                    self._bounded_retry_sleep(attempt, retry_after, remaining_after)
+                )
                 continue
             if failed:
                 raise SpicyApiError(
@@ -1730,7 +2474,31 @@ class SpicyClient:
     def _jitter(self, seconds: float) -> float:
         return seconds * (0.8 + self.random_value() * 0.4)
 
-    def _retry_delay(self, attempt: int, retry_after: str | None = None) -> float:
+    def _retry_delay(self, attempt: int, retry_after: float | str | None = None) -> float:
         exponential = min(0.5 * (2**attempt), 8.0)
-        server_delay = _parse_retry_after(retry_after) or 0.0
-        return max(self._jitter(exponential), server_delay)
+        server_seconds = (
+            _parse_retry_after(retry_after) if isinstance(retry_after, str) else retry_after
+        )
+        draw = self.random_value()
+        exp_delay = exponential * (0.8 + draw * 0.4)
+        if server_seconds is not None and server_seconds > 0:
+            # Add +0%..+20% positive jitter so retries spread out without firing
+            # earlier than the server asked.
+            server_delay = server_seconds * (1.0 + draw * 0.2)
+            return max(exp_delay, server_delay)
+        return exp_delay
+
+    def _bounded_retry_sleep(
+        self,
+        attempt: int,
+        retry_after: float | None,
+        remaining: float,
+    ) -> float:
+        delay = self._retry_delay(attempt, retry_after)
+        cap = max(0.0, remaining)
+        if retry_after is not None and retry_after > 0:
+            # Preserve the server's Retry-After floor while trimming excess positive jitter
+            # if it would otherwise exhaust the request deadline.
+            headroom_cap = max(retry_after, cap - 0.5)
+            return min(delay, headroom_cap, cap)
+        return min(delay, cap)

@@ -1332,3 +1332,228 @@ class WaitDeadlinePreservesTaskId(unittest.TestCase):
         # 2. The timeout finally raised must carry the task id.
         self.assertEqual(caught.exception.task_id, "tsk_flaky")
         self.assertIn("tsk_flaky", str(caught.exception))
+
+
+class RetryAfterAnd50302Tests(unittest.TestCase):
+    def test_parse_retry_after_handles_seconds_and_http_dates(self):
+        parse = client_module._parse_retry_after
+        self.assertIsNone(parse(None))
+        self.assertIsNone(parse(""))
+        self.assertIsNone(parse("   "))
+        self.assertIsNone(parse("not-a-delay"))
+        self.assertIsNone(parse("nan"))
+        self.assertIsNone(parse("inf"))
+        self.assertIsNone(parse("-inf"))
+        self.assertEqual(parse("7"), 7.0)
+        self.assertEqual(parse(" 1.5 "), 1.5)
+        self.assertEqual(parse("0"), 0.0)
+        self.assertEqual(parse("-5"), 0.0)
+
+        # RFC 9110 IMF-fixdate: 2026-10-21T07:28:15Z = 1792567695
+        target_ts = 1792567695.0
+        self.assertAlmostEqual(
+            parse("Wed, 21 Oct 2026 07:28:15 GMT", now=lambda: target_ts - 15.0),
+            15.0,
+            places=3,
+        )
+        # Past HTTP-Date clamps to 0 instead of going negative.
+        self.assertEqual(
+            parse("Wed, 21 Oct 2026 07:28:15 GMT", now=lambda: target_ts + 30.0),
+            0.0,
+        )
+        # Naive asctime HTTP-Date is interpreted as UTC per RFC 9110.
+        self.assertAlmostEqual(
+            parse("Wed Oct 21 07:28:15 2026", now=lambda: target_ts - 12.0),
+            12.0,
+            places=3,
+        )
+
+    def test_retry_after_adds_positive_jitter_and_never_sleeps_early(self):
+        for draw, expected in [(0.0, 5.0), (0.5, 5.5), (1.0, 6.0)]:
+            with self.subTest(draw=draw):
+                sleeps: list[float] = []
+                transport = QueueTransport([
+                    response({"code": 429, "msg": "rate limited"}, 429, {"Retry-After": "5"}),
+                    response({"code": 200, "msg": "success", "data": {"available": "1.00"}}),
+                ])
+                client = client_module.SpicyClient(
+                    "test-key",
+                    transport=transport,
+                    sleep=sleeps.append,
+                    random_value=lambda _d=draw: _d,
+                    max_retries=2,
+                )
+                client.get_balance()
+                self.assertEqual(len(sleeps), 1)
+                self.assertGreaterEqual(sleeps[0], 5.0)
+                self.assertAlmostEqual(sleeps[0], expected, places=6)
+
+    def test_retry_after_http_date_retries_with_positive_jitter(self):
+        import email.utils
+        import time
+
+        future_date = email.utils.formatdate(time.time() + 4.0, usegmt=True)
+        sleeps: list[float] = []
+        transport = QueueTransport([
+            response({"code": 429, "msg": "rate limited"}, 429, {"Retry-After": future_date}),
+            response({"code": 200, "msg": "success", "data": {"available": "1.00"}}),
+        ])
+        client = client_module.SpicyClient(
+            "test-key",
+            transport=transport,
+            sleep=sleeps.append,
+            random_value=lambda: 0.5,
+            max_retries=2,
+        )
+        client.get_balance()
+        self.assertEqual(len(sleeps), 1)
+        # ~4s remaining with +10% positive jitter should be > 3.0s and < 5.5s.
+        self.assertGreater(sleeps[0], 3.0)
+        self.assertLess(sleeps[0], 5.5)
+
+    def test_long_http_date_retry_after_and_non_json_503_fail_fast(self):
+        import email.utils
+        import time
+
+        far_date = email.utils.formatdate(time.time() + 3600.0, usegmt=True)
+        sleeps: list[float] = []
+        transport = QueueTransport([
+            response({"code": 429, "msg": "daily limit"}, 429, {"Retry-After": far_date}),
+        ])
+        client = client_module.SpicyClient(
+            "test-key",
+            transport=transport,
+            sleep=sleeps.append,
+            max_retries=3,
+        )
+        with self.assertRaises(client_module.SpicyApiError) as raised:
+            client.get_balance()
+        self.assertEqual(len(transport.calls), 1)
+        self.assertEqual(sleeps, [])
+        self.assertIsNotNone(raised.exception.retry_after_seconds)
+        self.assertGreater(raised.exception.retry_after_seconds, 3500.0)
+
+        # Non-JSON 503 with a long Retry-After must also bail out instead of sleeping out budget.
+        html_sleeps: list[float] = []
+        html_transport = QueueTransport([
+            (503, {"Retry-After": "3600"}, b"<html>Service Unavailable</html>"),
+        ])
+        html_client = client_module.SpicyClient(
+            "test-key",
+            transport=html_transport,
+            sleep=html_sleeps.append,
+            max_retries=3,
+        )
+        with self.assertRaises(client_module.SpicyApiError) as html_raised:
+            html_client.get_balance()
+        self.assertEqual(len(html_transport.calls), 1)
+        self.assertEqual(html_sleeps, [])
+        self.assertEqual(html_raised.exception.retry_after_seconds, 3600.0)
+
+    def test_50302_is_never_retried_on_create_task_or_wait(self):
+        sleeps: list[float] = []
+        transport = QueueTransport([
+            response(
+                {"code": 50302, "msg": "upstream failed", "request_id": "req-50302"},
+                503,
+                {"Retry-After": "1"},
+            ),
+            response({"code": 200, "msg": "success", "data": {"taskId": "job-1"}}, 202),
+        ])
+        client = client_module.SpicyClient(
+            "test-key",
+            transport=transport,
+            sleep=sleeps.append,
+            max_retries=3,
+        )
+        with self.assertRaises(client_module.SpicyApiError) as raised:
+            client.create_task(model="m", input_data={}, idempotency_key="idem-1")
+        self.assertEqual(raised.exception.status, 503)
+        self.assertEqual(raised.exception.code, 50302)
+        self.assertEqual(raised.exception.retry_after_seconds, 1.0)
+        self.assertIn("Idempotency-Key", raised.exception.recovery)
+        self.assertEqual(len(transport.calls), 1)
+        self.assertEqual(sleeps, [])
+
+        # Inside wait_for_terminal, 50302 must also propagate immediately even with Retry-After.
+        wait_transport = QueueTransport([
+            response(
+                {"code": 50302, "msg": "recorded failure", "request_id": "req-wait"},
+                503,
+                {"Retry-After": "2"},
+            ),
+        ])
+        wait_client = client_module.SpicyClient(
+            "test-key",
+            transport=wait_transport,
+            sleep=sleeps.append,
+            max_retries=3,
+        )
+        with self.assertRaises(client_module.SpicyApiError) as wait_raised:
+            wait_client.wait_for_terminal("job-1", timeout_seconds=120.0)
+        self.assertEqual(wait_raised.exception.code, 50302)
+        self.assertEqual(len(wait_transport.calls), 1)
+        self.assertEqual(sleeps, [])
+
+    def test_wait_for_terminal_waits_for_long_retry_after_inside_wait_budget(self):
+        clock = [0.0]
+        sleeps: list[float] = []
+
+        def sleep(seconds: float) -> None:
+            sleeps.append(seconds)
+            clock[0] += seconds
+
+        transport = QueueTransport([
+            # 45s exceeds request_timeout_seconds (30s), so _request returns the error immediately
+            # instead of sleeping out its 30s budget; wait_for_terminal has 180s and should honour
+            # the 45s window (+ positive jitter) and keep polling.
+            response(
+                {"code": 429, "msg": "rate limited", "request_id": "req-429"},
+                429,
+                {"Retry-After": "45"},
+            ),
+            response(
+                {"code": 200, "msg": "success", "data": {"taskId": "job-1", "state": "succeeded"}}
+            ),
+        ])
+        client = client_module.SpicyClient(
+            "test-key",
+            transport=transport,
+            sleep=sleep,
+            monotonic=lambda: clock[0],
+            random_value=lambda: 0.5,
+            request_timeout_seconds=30.0,
+            max_retries=3,
+        )
+        task = client.wait_for_terminal("job-1", timeout_seconds=180.0)
+        self.assertEqual(task["state"], "succeeded")
+        self.assertEqual(len(transport.calls), 2)
+        self.assertEqual(len(sleeps), 1)
+        self.assertGreaterEqual(sleeps[0], 45.0)
+        self.assertAlmostEqual(sleeps[0], 49.5, places=6)
+
+    def test_wait_for_terminal_fails_fast_when_retry_after_outlasts_wait_budget(self):
+        clock = [0.0]
+        sleeps: list[float] = []
+        transport = QueueTransport([
+            response(
+                {"code": 429, "msg": "rate limited", "request_id": "req-429"},
+                429,
+                {"Retry-After": "120"},
+            ),
+        ])
+        client = client_module.SpicyClient(
+            "test-key",
+            transport=transport,
+            sleep=sleeps.append,
+            monotonic=lambda: clock[0],
+            random_value=lambda: 0.5,
+            request_timeout_seconds=30.0,
+            max_retries=3,
+        )
+        with self.assertRaises(client_module.SpicyApiError) as raised:
+            client.wait_for_terminal("job-1", timeout_seconds=60.0)
+        self.assertEqual(raised.exception.status, 429)
+        self.assertEqual(raised.exception.retry_after_seconds, 120.0)
+        self.assertEqual(len(transport.calls), 1)
+        self.assertEqual(sleeps, [])
