@@ -1,0 +1,32 @@
+site_name: SpicyAPI Python SDK
+site_description: Zero-dependency Python 3.11+ client for SpicyAPI — 200+ image, video, audio, and chat models with transparent pay-as-you-go USD pricing.
+site_url: https://spicyapi.readthedocs.io/
+repo_name: spicyapi-ai/spicy-python
+repo_url: https://github.com/spicyapi-ai/spicy-python
+copyright: Copyright &copy; SpicyAPI
+
+theme:
+  name: material
+  palette:
+    - scheme: default
+      primary: deep orange
+      accent: deep orange
+      toggle:
+        icon: material/brightness-7
+        name: Switch to dark mode
+    - scheme: slate
+      primary: deep orange
+      accent: deep orange
+      toggle:
+        icon: material/brightness-4
+        name: Switch to light mode
+  features:
+    - navigation.sections
+    - content.code.copy
+
+nav:
+  - Overview: index.md
+  - Quickstart: quickstart.md
+  - Uploads & Assets: workflows.md
+  - Webhooks: webhooks.md
+  - Client Reference: reference.md

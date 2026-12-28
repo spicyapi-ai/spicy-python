@@ -1,0 +1,27 @@
+cff-version: 1.2.0
+message: "If you use spicyapi in research, benchmarks, or technical reports, please cite it using this metadata."
+title: "spicyapi: Official Python SDK for SpicyAPI"
+type: software
+version: "0.3.1"
+license: MIT
+url: "https://spicyapi.ai"
+repository-code: "https://github.com/spicyapi-ai/spicy-python"
+abstract: >-
+  Zero-dependency Python 3.11+ client for SpicyAPI, providing unified access to
+  image, video, audio, and chat generation models with transparent pay-as-you-go
+  USD quoting, asynchronous task polling, file uploads, asset library management,
+  and webhook signature verification.
+keywords:
+  - ai-api
+  - generative-ai
+  - image-generation
+  - video-generation
+  - audio-generation
+  - python-sdk
+  - spicyapi
+authors:
+  - name: "SpicyAPI"
+    website: "https://spicyapi.ai"
+contact:
+  - email: "support@spicyapi.ai"
+    website: "https://spicyapi.ai/contact"
