@@ -391,7 +391,8 @@ class GoneFileTests(unittest.TestCase):
 
     def assert_not_told_to_resend(self, error):
         self.assertIn("expired or was deleted", error.recovery)
-        self.assertIn("run the task again", error.recovery)
+        # The old key returns the task whose file is gone.
+        self.assertIn("run the task again under a new Idempotency-Key", error.recovery)
         self.assertNotIn("same request again", error.recovery)
 
     def test_a_download_link_and_a_save_are_asked_for_once(self):
@@ -432,6 +433,14 @@ class GoneFileTests(unittest.TestCase):
                 self.assertIs(error.outcome_unknown, True)
                 self.assertIn(KEY, str(error))
 
+    def test_only_this_pair_of_status_and_code_settles_a_create(self):
+        for status, code in ((410, 500), (502, 404), (400, 404)):
+            with self.subTest(status=status, code=code):
+                error, _ = create_error(refusal(status, code))
+                self.assertEqual((error.status, error.code), (status, code))
+                self.assertIs(error.outcome_unknown, True)
+                self.assertIn(KEY, str(error))
+
     def test_it_does_not_settle_an_earlier_unclear_attempt(self):
         error, script = create_error(ConnectionResetError("reset"), self.GONE, max_retries=1)
         self.assertEqual(script.keys, [KEY, KEY])
@@ -440,11 +449,16 @@ class GoneFileTests(unittest.TestCase):
         # Running it again under a new key could pay for a second task.
         self.assertNotIn("run the task again", error.recovery)
 
-    def test_a_wait_ended_by_it_does_not_say_to_read_the_task_again(self):
-        error = wait_error(self.GONE)
-        self.assertEqual(error.task_id, TASK)
-        self.assertEqual(str(error), "Refused.")
-        self.assert_not_told_to_resend(error)
+    def test_a_wait_ended_by_it_never_says_to_run_the_task_again(self):
+        # Reading a task never answers 410, so something in between did, and the task is still
+        # there and billed.
+        for answer in (self.GONE, (410, {}, b'{"code":404,"msg":"Gone"}')):
+            with self.subTest(answer=answer):
+                error = wait_error(answer)
+                self.assertEqual((error.status, error.code), (410, 404))
+                self.assertEqual(error.task_id, TASK)
+                self.assertIn("do not submit it again", str(error))
+                self.assertNotIn("run the task again", f"{error} {error.recovery}".lower())
 
 
 class SilentResendTests(unittest.TestCase):

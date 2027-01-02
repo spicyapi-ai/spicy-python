@@ -17,7 +17,7 @@
 - `verify_webhook` accepts bodies up to 8 MiB by default instead of 1 MiB. A delivery with a large
   input or output, such as an embedding batch, was refused on every redelivery.
 - HTTP 410 with `code` 404, a file that has expired or was deleted, counts as a final answer, and
-  `recovery` says to run the task again instead of resending.
+  `recovery` says to run the task again under a new `Idempotency-Key` instead of resending.
 - `recovery` for 40309 names its cause: an age-gated example file in the input.
 - Synced the pinned API contract (`40309`, `410`).
 

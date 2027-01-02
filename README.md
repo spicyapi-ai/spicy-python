@@ -328,7 +328,7 @@ alone is not enough:
 | `40303` | the region is not served | changing the key or the model does not help |
 | `40309` | the input reuses an age-gated example file from a model page, and the account has not confirmed that its holder is an adult | confirm it once on that model's page (view the blurred example), then send it again; or use your own file |
 | `40310` | the account has not verified its email address | open the verification link, then call again |
-| `404` with HTTP `410` | the file existed but has expired or was deleted | resending never brings it back; run the task again, and download or save outputs before they expire |
+| `404` with HTTP `410` | the file existed but has expired or was deleted | resending never brings it back; run the task again with a **new** idempotency key, and download or save outputs before they expire |
 | `40901` | the price moved before the task was created | quote again, keep the same idempotency key |
 | `429` | requests are arriving too fast | wait for `retry_after_seconds`, then send it again under the same key |
 | `42901` | too many of the account's tasks are running | wait for one to finish, then send it again under the same key |

@@ -290,12 +290,11 @@ RECOVERY_BY_CODE: Mapping[int, str] = {
 }
 
 # HTTP 410 comes with the business code 404, so it cannot be told from a plain 404 by code. Left out
-# while an earlier attempt may have created a task: running it again could then pay for a second
-# one.
+# while a task exists or may exist: running it again would then pay for a second one.
 _GONE_RECOVERY = (
     "the file existed but has expired or was deleted, and resending never brings it back: run the "
-    "task again to get a new file, and download it or save it to the asset library before it "
-    "expires"
+    "task again under a new Idempotency-Key to get a new file, and download it or save it to the "
+    "asset library before it expires"
 )
 
 TransportResult = tuple[int, Mapping[str, str], bytes]
@@ -354,7 +353,8 @@ class SpicyApiError(RuntimeError):
         """
         by_code = RECOVERY_BY_CODE.get(self.code, "") if self.code is not None else ""
         if not self.outcome_unknown:
-            return _GONE_RECOVERY if self.status == 410 and self.code == 404 else by_code
+            gone = self.status == 410 and self.code == 404 and self.task_id is None
+            return _GONE_RECOVERY if gone else by_code
         resend = (
             "an earlier attempt may have created the task: "
             + _resend_advice(self, "under the same Idempotency-Key")
@@ -2356,8 +2356,7 @@ class SpicyClient:
         except BaseException as error:
             if task_id:
                 # A 404 means that this key cannot see such a task, so nothing is claimed about it.
-                # A 410, which has the code 404, means that there is nothing left to read.
-                missing = isinstance(error, SpicyApiError) and 404 in (error.status, error.code)
+                missing = isinstance(error, SpicyApiError) and error.status == 404
                 _annotate(
                     error,
                     "" if missing else (
@@ -2592,7 +2591,8 @@ class SpicyClient:
 
         An output that has expired or was deleted raises with ``status`` 410
         and ``code`` 404, or a plain 404 once it has been cleaned up. That is
-        permanent: run the task again for a new file.
+        permanent: run the task again under a new Idempotency-Key for a new
+        file.
         """
         if not task_id:
             raise ValueError("task_id is required")
