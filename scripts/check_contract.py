@@ -153,6 +153,19 @@ def main(argv: list[str]) -> int:
             )
             failed = True
 
+    # One direction only: a code the contract adds reaches the caller unchanged, while advice for a
+    # code the contract no longer lists is wrong.
+    unlisted = {str(code) for code in _client.RECOVERY_BY_CODE} - enum_after(
+        live, "    ErrorEnvelope:", "code:"
+    )
+    if unlisted:
+        print(
+            f"[contract] RECOVERY_BY_CODE explains codes the contract does not list: "
+            f"{sorted(unlisted)}",
+            file=sys.stderr,
+        )
+        failed = True
+
     if failed:
         return 1
     against = "the pinned contract (offline)" if offline else "the published contract"

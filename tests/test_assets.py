@@ -664,6 +664,21 @@ class ReasonTests(unittest.TestCase):
         self.assertIn("asset_entity_name_taken", client_module.ASSET_ERROR_REASONS)
         self.assertEqual(len(client_module.ASSET_ERROR_REASONS), 8)
 
+    def test_the_pinned_contract_lists_the_codes_this_package_explains(self):
+        codes = {int(code) for code in contract_enum("    ErrorEnvelope:", "code:")}
+        self.assertLessEqual({40309, 40310}, codes)
+        self.assertLessEqual(set(client_module.RECOVERY_BY_CODE), codes)
+
+        # HTTP 410 has no code of its own, so the package tells it from a plain 404 by the status.
+        self.assertNotIn(410, codes)
+        text = (ROOT / "contracts" / "openapi.yaml").read_text(encoding="utf-8")
+        self.assertIn("\n    Gone:\n", text)
+        for operation in ("createDownloadUrl", "createAsset"):
+            with self.subTest(operation):
+                start = text.index(f"operationId: {operation}\n")
+                responses = text[start : text.index("\n  /", start)]
+                self.assertIn("'410': { $ref: '#/components/responses/Gone' }", responses)
+
     def test_data_reason_becomes_the_error_reason_unknown_values_included(self):
         transport = Transport([
             failure(400, code=400, data={"reason": "asset_library_full"}),

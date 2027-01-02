@@ -822,6 +822,17 @@ paths:
         after the previous step succeeds with ready platform-stored outputs;
         unexecuted steps are never charged and failed steps are refunded
         automatically.
+
+        Send an `Idempotency-Key` to retry safely. Repeating the same key with the
+        same preset and input returns the original `workflowId` and first-step
+        task, and the first step is charged once, including when requests overlap
+        or an earlier response was lost. For this endpoint the key belongs to the
+        submitting API key and stays bound to its workflow run for as long as the
+        run exists; the same value sent with another API key starts a separate
+        run. Reusing the key with a different preset or input returns `409`. If
+        the first step was rejected, for example for insufficient balance, nothing
+        was created and the same key can be sent again, with changed input if
+        needed.
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
@@ -861,7 +872,10 @@ paths:
         Returns per-step task identifiers, states, costs, and final outputs for a
         workflow run created by this API key. When the active step succeeds with
         ready platform-stored outputs, the server idempotently creates the next
-        step task using standard task admission and billing.
+        step task using standard task admission and billing. A first step without
+        a `taskId` is still being created; keep polling. If the next step cannot
+        be started yet, for example because of a concurrency limit, the run stays
+        `running` and the next poll tries again.
       parameters:
         - name: workflowId
           in: path
@@ -909,6 +923,7 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
+        '410': { $ref: '#/components/responses/Gone' }
         '413': { $ref: '#/components/responses/PayloadTooLarge' }
         '429': { $ref: '#/components/responses/RateLimited' }
         '500': { $ref: '#/components/responses/ServerError' }
@@ -1034,6 +1049,7 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
+        '410': { $ref: '#/components/responses/Gone' }
         '429': { $ref: '#/components/responses/RateLimited' }
         '500': { $ref: '#/components/responses/ServerError' }
         '503': { $ref: '#/components/responses/Unavailable' }
@@ -1432,6 +1448,8 @@ paths:
               schema: { type: string, format: binary }
         '400': { $ref: '#/components/responses/OpenAIError' }
         '401': { $ref: '#/components/responses/OpenAIError' }
+        '403': { $ref: '#/components/responses/OpenAIError' }
+        '410': { $ref: '#/components/responses/OpenAIGone' }
         '429': { $ref: '#/components/responses/OpenAIError' }
         '503': { $ref: '#/components/responses/OpenAIError' }
   /v1/images/generations:
@@ -1497,6 +1515,8 @@ paths:
         '400': { $ref: '#/components/responses/OpenAIError' }
         '401': { $ref: '#/components/responses/OpenAIError' }
         '402': { $ref: '#/components/responses/OpenAIError' }
+        '403': { $ref: '#/components/responses/OpenAIError' }
+        '410': { $ref: '#/components/responses/OpenAIGone' }
         '429': { $ref: '#/components/responses/OpenAIError' }
         '502': { $ref: '#/components/responses/OpenAIError' }
         '503': { $ref: '#/components/responses/OpenAIError' }
@@ -1606,6 +1626,8 @@ paths:
         '400': { $ref: '#/components/responses/OpenAIError' }
         '401': { $ref: '#/components/responses/OpenAIError' }
         '402': { $ref: '#/components/responses/OpenAIError' }
+        '403': { $ref: '#/components/responses/OpenAIError' }
+        '410': { $ref: '#/components/responses/OpenAIGone' }
         '429': { $ref: '#/components/responses/OpenAIError' }
         '502': { $ref: '#/components/responses/OpenAIError' }
         '503': { $ref: '#/components/responses/OpenAIError' }
@@ -1977,7 +1999,8 @@ paths:
         Responds `302 Found` with a short-lived signed download URL for the
         task's primary output, the same address `/api/v1/common/download-url`
         would issue. `409` while the task is still queued or running; `404`
-        when the task failed or has no downloadable output.
+        when the task failed or has no downloadable output; `410` when the
+        file was there but has expired or was deleted.
       parameters:
         - name: videoId
           in: path
@@ -1996,6 +2019,7 @@ paths:
         '403': { $ref: '#/components/responses/OpenAIError' }
         '404': { $ref: '#/components/responses/OpenAIError' }
         '409': { $ref: '#/components/responses/OpenAIError' }
+        '410': { $ref: '#/components/responses/OpenAIGone' }
         '429': { $ref: '#/components/responses/OpenAIError' }
         '500': { $ref: '#/components/responses/OpenAIError' }
         '503': { $ref: '#/components/responses/OpenAIError' }
@@ -2077,10 +2101,19 @@ components:
       description: Insufficient balance (`40201`) or a spend cap was reached (`40202`).
       content: { application/json: { schema: { $ref: '#/components/schemas/ErrorEnvelope' } } }
     Forbidden:
-      description: Account, model, API-key, IP, or region authorization failed.
+      description: >-
+        Account, model, API-key, IP, or region authorization failed. Two codes are cleared by the account holder
+        rather than by changing the request: `40310` (verify the account email) and `40309` (confirm your age to
+        reuse an age-gated example file).
       content: { application/json: { schema: { $ref: '#/components/schemas/ErrorEnvelope' } } }
     NotFound:
       description: Resource does not exist or is not visible to this account and API key. These cases are intentionally indistinguishable.
+      content: { application/json: { schema: { $ref: '#/components/schemas/ErrorEnvelope' } } }
+    Gone:
+      description: >-
+        The task output existed but its retention period has ended or it was deleted. HTTP 410 with business code
+        `404` (there is no separate code). Permanent: retrying never succeeds, so run the task again to get a new
+        file, and download or save outputs before they expire.
       content: { application/json: { schema: { $ref: '#/components/schemas/ErrorEnvelope' } } }
     Conflict:
       description: Idempotency or media-transfer state conflicts with this request.
@@ -2117,6 +2150,13 @@ components:
         `/api/v1` would return. A content-policy refusal is HTTP 400 with `code: content_rejected`, so it can
         be told apart from a parameter error (`invalid_request` / `unsupported_parameter`, with `param` set when
         the error is about one field).
+      content: { application/json: { schema: { $ref: '#/components/schemas/OpenAIErrorBody' } } }
+    OpenAIGone:
+      description: >-
+        The task's output existed but its retention period has ended or it was deleted. HTTP 410 in the OpenAI shape
+        with `type: invalid_request_error` and `code: not_found`. Permanent: retrying never succeeds. On the
+        synchronous image and speech endpoints this only happens when a request is repeated with the
+        `Idempotency-Key` of an earlier task whose output is already gone; send a new key to generate again.
       content: { application/json: { schema: { $ref: '#/components/schemas/OpenAIErrorBody' } } }
     AnthropicError:
       description: Error in the Anthropic `{type:"error",error:{type,message}}` shape.
@@ -2209,7 +2249,7 @@ components:
           properties:
             code:
               type: integer
-              enum: [400, 40003, 40004, 401, 40201, 40202, 403, 40301, 40302, 40303, 40310, 404, 409, 40901, 413, 429, 42901, 500, 503, 50301, 50302]
+              enum: [400, 40003, 40004, 401, 40201, 40202, 403, 40301, 40302, 40303, 40309, 40310, 404, 409, 40901, 413, 429, 42901, 500, 503, 50301, 50302]
               description: >-
                 Business code. `40003`: an uploaded file's actual size, media type or signature does not match its
                 upload ticket (file commit). `40004`: the request is valid but no deployment can serve this exact
@@ -2223,9 +2263,14 @@ components:
                 Console. `40302`: the caller's address is not in this key's IP allow-list. `40303`: the request
                 comes from a region this service is not offered in; the message deliberately does not state how
                 that is determined, and neither does this description.
+                `40309`: the input reuses an age-gated example file from a model page, and the account has not
+                confirmed that its holder is an adult. Returned when a task is created; nothing is created or
+                charged. Confirm your age once in the Console and send the same request again, or use your own file.
                 `40310`: the account has not verified its email address yet, so it cannot run models. Open the
                 verification link that was emailed at sign-up, or send a new one from the Console; the key starts
                 working as soon as the address is verified, with no change on your side.
+                `404`: the resource does not exist or is not visible to this key (HTTP 404), or it is a file that
+                existed and is gone for good (HTTP 410). The code is the same; the HTTP status tells them apart.
             msg:
               type: string
               description: Human-readable explanation, English unless `Accept-Language` or the account's API error language selects another supported language. Never parse it; branch on `code`.
@@ -3586,7 +3631,10 @@ components:
                 (the model does not accept this field, value or message part), `content_rejected` (the
                 model's content policy refused the request; HTTP 400, and retrying the same input will be
                 refused again), `model_not_found`, `invalid_api_key`, `insufficient_balance`,
-                `model_not_allowed`, `model_unavailable`, `rate_limit_exceeded`, `upstream_failed`.
+                `model_not_allowed`, `model_unavailable`, `rate_limit_exceeded`, `upstream_failed`,
+                `email_not_verified` (HTTP 403: verify the account email, then send the same request again),
+                `adult_confirmation_required` (HTTP 403: the input reuses an age-gated example file; confirm your
+                age in the Console first).
     AnthropicErrorBody:
       type: object
       required: [type, error]
@@ -3604,7 +3652,7 @@ components:
               type: string
               description: >-
                 SpicyAPI extension: the same stable reason as `error.code` in the OpenAI shape (for example
-                `content_rejected`, `unsupported_parameter`, `invalid_request`). Official Anthropic SDKs ignore it;
+                `content_rejected`, `unsupported_parameter`, `email_not_verified`, `invalid_request`). Official Anthropic SDKs ignore it;
                 read it from the raw error body to tell a content-policy refusal from a bad parameter.
     OpenAIModelList:
       type: object
