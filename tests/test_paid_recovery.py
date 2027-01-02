@@ -418,6 +418,13 @@ class GoneFileTests(unittest.TestCase):
         error = caught(lambda: client.create_download_url(TASK))
         self.assertEqual((error.status, error.code, error.recovery), (404, 404, ""))
 
+    def test_an_answer_without_a_request_id_says_nothing_about_the_file(self):
+        for read in ("get_task", "create_download_url"):
+            with self.subTest(read):
+                client = client_for(Script((410, {}, b'{"code":404,"msg":"Gone"}')))
+                error = caught(lambda read=read, client=client: getattr(client, read)(TASK))
+                self.assertEqual((error.status, error.code, error.recovery), (410, 404, ""))
+
     def test_a_create_refused_with_it_is_settled(self):
         error, script = create_error(self.GONE, max_retries=3)
         self.assertEqual(script.keys, [KEY])

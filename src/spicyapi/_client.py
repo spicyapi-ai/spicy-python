@@ -353,8 +353,9 @@ class SpicyApiError(RuntimeError):
         """
         by_code = RECOVERY_BY_CODE.get(self.code, "") if self.code is not None else ""
         if not self.outcome_unknown:
-            gone = self.status == 410 and self.code == 404 and self.task_id is None
-            return _GONE_RECOVERY if gone else by_code
+            # Without a request ID it was not the platform that answered.
+            gone = self.status == 410 and self.code == 404 and self.request_id != ""
+            return _GONE_RECOVERY if gone and self.task_id is None else by_code
         resend = (
             "an earlier attempt may have created the task: "
             + _resend_advice(self, "under the same Idempotency-Key")
