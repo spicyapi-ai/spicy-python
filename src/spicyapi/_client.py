@@ -25,6 +25,7 @@ import base64
 import contextlib
 import datetime
 import email.utils
+import functools
 import hashlib
 import hmac
 import http.client
@@ -221,15 +222,55 @@ RECOVERY_BY_CODE: Mapping[int, str] = {
         "the request is valid but no deployment serves this parameter combination: change the "
         "parameter named in the message, or pick another model. The identical request fails again"
     ),
+    401: (
+        "the key is missing, wrong or revoked: check the api_key this client was built with. "
+        "Resending with the same key is refused again"
+    ),
+    40201: (
+        "the balance does not cover this request and nothing was charged: add funds in the "
+        "Console, then send it again. Resending before that is refused again"
+    ),
+    40202: (
+        "a spending limit of this key or account is reached and nothing was charged: raise the "
+        "limit in the Console or wait until it resets. Adding funds does not help"
+    ),
+    403: (
+        "this key lacks the permission for this call, or the account cannot call the API right "
+        "now: check the key's permissions in the Console. Resending is refused again"
+    ),
+    40301: (
+        "this key is not allowed to run this model: allow the model for the key in the Console, or "
+        "use another key"
+    ),
+    40302: (
+        "this key does not accept calls from this IP address: call from an allowed address, or "
+        "change the key's IP allow-list in the Console"
+    ),
+    40303: (
+        "the request came from a region this service is not offered in. Changing the key or the "
+        "model does not help"
+    ),
+    40309: (
+        "the account owner has to confirm being 18 or older: do that in the Console, then send the "
+        "request again"
+    ),
     40310: (
-        "the account has not verified its email address yet, so it cannot run models: open the "
-        "verification link sent at sign-up, or send a new one from the Console. The same key "
-        "works as soon as the address is verified; resending before that is refused again"
+        "the account has not verified its email address yet, so it cannot run models or call the "
+        "API: open the verification link sent at sign-up, or send a new one from the Console. The "
+        "same key works as soon as the address is verified; resending before that is refused again"
     ),
     40901: (
         "the quote expired or the price changed before the funds were reserved: quote again and "
         "resend with the new quoteId and expectedCost. Keep the original Idempotency-Key so an "
         "already accepted task is recovered instead of created twice"
+    ),
+    429: (
+        "requests are arriving too fast and this one was not processed: wait for "
+        "retry_after_seconds when it is set, then send it again"
+    ),
+    42901: (
+        "too many tasks of this account are running and no task was created: wait for one to "
+        "finish, then send the request again"
     ),
     50301: (
         "the model has no usable deployment or effective price right now: retry later with "
@@ -256,7 +297,21 @@ class SpicyApiError(RuntimeError):
     otherwise. Branch on it (or on ``code``) rather than on the message, which follows the
     account's error language. See ASSET_ERROR_REASONS for the values in use today; an unknown value
     is passed through as received.
+
+    An error from create_task, retry_task or wait_for_terminal also says how to carry on without
+    paying twice. SpicyTimeoutError has the same three attributes, and a KeyboardInterrupt or any
+    other exception that ends one of those calls gets them too:
+
+    - ``task_id``: the task that was created or was being read. Read it with wait_for_terminal; do
+      not submit it again.
+    - ``idempotency_key``: the key the create was sent under.
+    - ``outcome_unknown``: no clear answer came back, so the task may exist. Sending the same
+      request again under ``idempotency_key`` returns that task instead of paying for a second one.
     """
+
+    task_id: str | None = None
+    idempotency_key: str | None = None
+    outcome_unknown: bool = False
 
     def __init__(
         self,
@@ -282,7 +337,30 @@ class SpicyApiError(RuntimeError):
         Branch on ``code``, never on the message: the message is prose and is
         translated according to the account's API error language.
         """
-        return RECOVERY_BY_CODE.get(self.code, "") if self.code is not None else ""
+        by_code = RECOVERY_BY_CODE.get(self.code, "") if self.code is not None else ""
+        if not self.outcome_unknown:
+            return by_code
+        resend = (
+            "an earlier attempt may have created the task: send the same request again under the "
+            "same Idempotency-Key, which returns that task instead of creating a second one"
+        )
+        return f"{by_code}. {resend[0].upper()}{resend[1:]}" if by_code else resend
+
+
+class SpicyBillingError(SpicyApiError):
+    """402: the balance (``code`` 40201) or a spending limit (40202) does not cover the request.
+
+    Never retried automatically.
+    """
+
+
+class SpicyPermissionError(SpicyApiError):
+    """403: this key, account, address or region may not make the call. ``code`` says which.
+
+    403 is a missing key permission or an account that cannot call the API, 40301 a model the key
+    may not run, 40302 an IP address outside the key's allow-list, 40303 an unserved region, 40309
+    a missing age confirmation and 40310 an unverified email address. Never retried automatically.
+    """
 
 
 class SpicyUploadError(SpicyApiError):
@@ -296,7 +374,13 @@ class SpicyUploadError(SpicyApiError):
 
 
 class SpicyTimeoutError(TimeoutError):
-    """A local request or polling deadline elapsed; remote state is unknown."""
+    """A local request or polling deadline elapsed; remote state is unknown.
+
+    ``task_id``, ``idempotency_key`` and ``outcome_unknown`` mean the same as on SpicyApiError.
+    """
+
+    idempotency_key: str | None = None
+    outcome_unknown: bool = False
 
     def __init__(self, message: str, *, task_id: str | None = None) -> None:
         super().__init__(message)
@@ -309,6 +393,126 @@ class SpicyWebhookError(ValueError):
     def __init__(self, reason: str, message: str) -> None:
         super().__init__(message)
         self.reason = reason
+
+
+def _api_error_class(code: object) -> type[SpicyApiError]:
+    """The class of a failure envelope. It goes by the business code alone: a proxy's own 403 page
+    says nothing about the key."""
+    if isinstance(code, int):
+        if code == 402 or code // 100 == 402:
+            return SpicyBillingError
+        if code == 403 or code // 100 == 403:
+            return SpicyPermissionError
+    return SpicyApiError
+
+
+class _CreateOutcome:
+    """What is known about one paid request across all of its attempts.
+
+    From the moment an attempt is sent until the platform refuses it, the task may exist. A later
+    refusal says nothing about an earlier attempt: the key and the rate limit are checked before the
+    idempotency key is looked up.
+    """
+
+    def __init__(self) -> None:
+        self.unknown = False
+        self.task_id: str | None = None
+        self._before = False
+
+    def sending(self) -> None:
+        self._before = self.unknown
+        self.unknown = True
+
+    def answered(self, status: int, headers: Mapping[str, str], envelope: object) -> None:
+        if 200 <= status < 300:
+            # Only a success names the task it created.
+            self.task_id = _located_task_id(headers)
+        elif _is_refusal(status, headers, envelope):
+            self.unknown = self._before
+        elif isinstance(envelope, Mapping) and envelope.get("code") == 50302:
+            # A recorded failure of this very key, already refunded.
+            self.unknown = False
+
+
+def _is_refusal(status: int, headers: Mapping[str, str], envelope: object) -> bool:
+    """Whether the platform itself refused a request and nothing will come of it.
+
+    An answer in any other shape comes from something in between (a proxy, a CDN), which cannot know
+    what the platform did with the request. A 409 that names a time to come back is no refusal
+    either: an earlier request under the same key is still being processed.
+    """
+    if not isinstance(envelope, Mapping):
+        return False
+    code = envelope.get("code")
+    if (
+        not isinstance(code, int)
+        or not isinstance(envelope.get("msg"), str)
+        or not isinstance(envelope.get("request_id"), str)
+        or not envelope["request_id"]
+    ):
+        return False
+    if code == 50301:
+        return status == 503
+    if code == 409 and _header(headers, "Retry-After"):
+        return False
+    return 400 <= status < 500 and status != 408 and status in (code, code // 100)
+
+
+def _located_task_id(headers: Mapping[str, str]) -> str | None:
+    """The task named by the ``Location`` header of a successful create."""
+    try:
+        parsed = urllib.parse.urlsplit((_header(headers, "Location") or "").strip())
+    except ValueError:
+        return None
+    if not parsed.path.endswith("/jobs/recordInfo"):
+        return None
+    return urllib.parse.parse_qs(parsed.query).get("taskId", [""])[0].strip() or None
+
+
+def _names_a_task(data: object) -> bool:
+    task_id = data.get("taskId") if isinstance(data, Mapping) else None
+    return isinstance(task_id, str) and bool(task_id.strip())
+
+
+def _annotate(error: BaseException, advice: str, **fields: object) -> None:
+    """Add recovery details to an exception without changing what it is.
+
+    The advice extends the message of this package's own errors. Anything else (KeyboardInterrupt, a
+    cancellation, a custom transport's exception) keeps its arguments and carries it as a note.
+    """
+    for name, value in fields.items():
+        with contextlib.suppress(AttributeError, TypeError):  # it takes no attributes
+            setattr(error, name, value)
+    if not advice:
+        return
+    if isinstance(error, SpicyApiError | SpicyTimeoutError) and error.args:
+        message = str(error.args[0])
+        if advice not in message:
+            separator = " " if message.endswith((".", "!", "?")) else ". "
+            error.args = (f"{message}{separator}{advice}", *error.args[1:])
+    elif advice not in getattr(error, "__notes__", ()):
+        error.add_note(advice)
+
+
+def _annotate_create(error: BaseException, key: str, outcome: _CreateOutcome) -> None:
+    advice = ""
+    if outcome.task_id is not None:
+        _annotate(error, "", task_id=outcome.task_id)
+        advice = (
+            f"Task {outcome.task_id} was created and is billed as usual. Read it with "
+            f"wait_for_terminal({outcome.task_id!r}); do not submit it again"
+        )
+    elif outcome.unknown:
+        advice = (
+            "The task may have been created. Send the same request again with "
+            f"idempotency_key={key!r}: an existing task is returned instead of a second paid one"
+        )
+    _annotate(
+        error,
+        advice,
+        idempotency_key=key,
+        outcome_unknown=outcome.task_id is None and outcome.unknown,
+    )
 
 
 def _read_capped(
@@ -655,6 +859,8 @@ class _HTTPConnectionPool:
         headers: Mapping[str, str],
         body: bytes | None,
         timeout: float,
+        *,
+        on_resend: Callable[[], None] | None = None,
     ) -> TransportResult:
         return self._send_with_redirects(
             method=method,
@@ -664,6 +870,7 @@ class _HTTPConnectionPool:
             stream=None,
             stream_length=None,
             timeout=timeout,
+            on_resend=on_resend,
         )
 
     def request_stream(
@@ -696,6 +903,7 @@ class _HTTPConnectionPool:
         stream_length: int | None,
         stream_start_pos: int | None,
         deadline: float,
+        on_resend: Callable[[], None] | None = None,
     ) -> TransportResult:
         scheme = parsed.scheme.lower()
         host = parsed.hostname or ""
@@ -840,6 +1048,8 @@ class _HTTPConnectionPool:
                         and stream_start_pos is not None
                     ):
                         stream.seek(stream_start_pos)
+                    if sent_on_wire and on_resend is not None:
+                        on_resend()
                     continue
                 raise
             except BaseException:
@@ -858,6 +1068,7 @@ class _HTTPConnectionPool:
         stream: Any | None,
         stream_length: int | None,
         timeout: float,
+        on_resend: Callable[[], None] | None = None,
     ) -> TransportResult:
         deadline = time.monotonic() + timeout
         stream_start_pos: int | None = None
@@ -894,6 +1105,7 @@ class _HTTPConnectionPool:
                 stream_length=current_stream_length,
                 stream_start_pos=stream_start_pos,
                 deadline=deadline,
+                on_resend=on_resend,
             )
             if status not in _REDIRECT_STATUSES:
                 return status, response_headers, raw_body
@@ -949,6 +1161,8 @@ class _HTTPConnectionPool:
                 k: v for k, v in current_headers.items() if k.lower() not in drop_headers
             }
             current_url = next_url
+            if on_resend is not None:
+                on_resend()
 
 
 def is_terminal(task: Mapping[str, Any]) -> bool:
@@ -1854,6 +2068,12 @@ class SpicyClient:
         and a fresh key turns an unknown outcome into a second paid task. The
         same key with different request semantics returns 409 instead.
 
+        When this call fails, the error carries the key as ``idempotency_key``.
+        ``outcome_unknown`` is True when the task may exist all the same: send
+        the same model, input and callback_url again under that key to get it
+        back. When the server accepted the task but its answer was unreadable,
+        ``task_id`` names it.
+
         Pass quote_id and expected_cost from quote_task to make a price change
         fail with business code 40901 before any funds are reserved.
 
@@ -1920,13 +2140,7 @@ class SpicyClient:
             # not work" when the real cause is two timeouts colliding. Ten seconds of headroom
             # covers task creation itself plus the round trip.
             timeout_seconds = max(self.request_timeout_seconds, wait_seconds + 10)
-        return self._request(
-            "POST",
-            path,
-            body=body,
-            headers=request_headers,
-            timeout_seconds=timeout_seconds,
-        )
+        return self._create(path, body, request_headers, timeout_seconds)
 
     def get_task(
         self,
@@ -2023,16 +2237,40 @@ class SpicyClient:
                 return
 
     def retry_task(self, task_id: str, idempotency_key: str) -> dict[str, Any]:
+        """Create a new paid task from a failed or expired one.
+
+        Keep the key and reuse it for every resend, as in create_task. Errors carry the same
+        ``idempotency_key`` and ``outcome_unknown``.
+        """
         if not task_id:
             raise ValueError("task_id is required")
         if not idempotency_key.strip():
             raise ValueError("Idempotency-Key is required")
-        return self._request(
-            "POST",
-            "/jobs/retry",
-            body={"taskId": task_id},
-            headers={"Idempotency-Key": idempotency_key},
+        return self._create(
+            "/jobs/retry", {"taskId": task_id}, {"Idempotency-Key": idempotency_key}
         )
+
+    def _create(
+        self,
+        path: str,
+        body: Mapping[str, Any],
+        headers: Mapping[str, str],
+        timeout_seconds: float | None = None,
+    ) -> dict[str, Any]:
+        """Send a request that creates a paid task. Its errors say whether the task may exist."""
+        outcome = _CreateOutcome()
+        try:
+            return self._request(
+                "POST",
+                path,
+                body=body,
+                headers=headers,
+                timeout_seconds=timeout_seconds,
+                outcome=outcome,
+            )
+        except BaseException as error:
+            _annotate_create(error, headers["Idempotency-Key"], outcome)
+            raise
 
     def purge_task(self, task_id: str) -> dict[str, Any]:
         """Destroy a finished task's stored content: media, result and prompt.
@@ -2055,6 +2293,31 @@ class SpicyClient:
         task_id: str,
         *,
         timeout_seconds: float | None = None,
+    ) -> dict[str, Any]:
+        """Poll a task until it ends, and return its record.
+
+        Whatever ends the wait early (a timeout, a lost permission, a network failure,
+        KeyboardInterrupt), the task keeps running and is billed as usual. The exception carries its
+        ``task_id``: call this again with it instead of creating another task.
+        """
+        try:
+            return self._poll_until_terminal(task_id, timeout_seconds)
+        except BaseException as error:
+            if task_id:
+                # A 404 means that this key cannot see such a task, so nothing is claimed about it.
+                missing = isinstance(error, SpicyApiError) and error.status == 404
+                _annotate(
+                    error,
+                    "" if missing else (
+                        f"This does not affect task {task_id}, which is billed as usual. Read it "
+                        f"again with wait_for_terminal({task_id!r}); do not submit it again"
+                    ),
+                    task_id=task_id,
+                )
+            raise
+
+    def _poll_until_terminal(
+        self, task_id: str, timeout_seconds: float | None
     ) -> dict[str, Any]:
         total_timeout = self.wait_timeout_seconds if timeout_seconds is None else timeout_seconds
         deadline = self.monotonic() + total_timeout
@@ -2399,6 +2662,7 @@ class SpicyClient:
         headers: Mapping[str, str] | None = None,
         timeout_seconds: float | None = None,
         retryable: bool = True,
+        outcome: _CreateOutcome | None = None,
     ) -> Any:
         request_headers = {
             "Accept": "application/json",
@@ -2418,6 +2682,10 @@ class SpicyClient:
         # timeouts colliding.
         per_attempt = self.request_timeout_seconds if timeout_seconds is None else timeout
         request_deadline = self.monotonic() + timeout
+        send = self.transport
+        if outcome is not None and self._pool is not None and self._uses_pooled_transport():
+            # The pool may send a keyed request a second time by itself.
+            send = functools.partial(self._pool.request, on_resend=outcome.sending)
 
         for attempt in range(self.max_retries + 1):
             remaining = request_deadline - self.monotonic()
@@ -2425,8 +2693,10 @@ class SpicyClient:
                 raise SpicyTimeoutError(
                     f"request exceeded the local {timeout}s timeout"
                 )
+            if outcome is not None:
+                outcome.sending()
             try:
-                status, response_headers, raw = self.transport(
+                status, response_headers, raw = send(
                     method,
                     f"{self.base_url}{path}",
                     request_headers,
@@ -2463,6 +2733,8 @@ class SpicyClient:
             try:
                 envelope = json.loads(raw)
             except (json.JSONDecodeError, UnicodeDecodeError) as error:
+                if outcome is not None:
+                    outcome.answered(status, response_headers, None)
                 if (
                     retryable
                     and attempt < self.max_retries
@@ -2479,6 +2751,8 @@ class SpicyClient:
                     retry_after_seconds=retry_after,
                 ) from error
 
+            if outcome is not None:
+                outcome.answered(status, response_headers, envelope)
             code = envelope.get("code") if isinstance(envelope, dict) else None
             message = envelope.get("msg") if isinstance(envelope, dict) else None
             request_id = envelope.get("request_id", "") if isinstance(envelope, dict) else ""
@@ -2501,7 +2775,7 @@ class SpicyClient:
                 )
                 continue
             if failed:
-                raise SpicyApiError(
+                raise _api_error_class(code)(
                     message if isinstance(message, str) else f"request failed with HTTP {status}",
                     status=status,
                     code=code if isinstance(code, int) else None,
@@ -2514,6 +2788,13 @@ class SpicyClient:
             if "data" not in envelope:
                 raise SpicyApiError(
                     "successful envelope omitted data",
+                    status=status,
+                    code=code,
+                    request_id=request_id,
+                )
+            if outcome is not None and not _names_a_task(envelope["data"]):
+                raise SpicyApiError(
+                    "successful response named no task",
                     status=status,
                     code=code,
                     request_id=request_id,

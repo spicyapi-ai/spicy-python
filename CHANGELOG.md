@@ -2,8 +2,18 @@
 
 ## Unreleased
 
+### Added
+
+- Errors from `create_task`, `retry_task` and `wait_for_terminal` carry `task_id`, `idempotency_key`
+  and `outcome_unknown`, and their message says how to pick the task up again instead of paying for a
+  second one. An interruption such as `KeyboardInterrupt` keeps its type and gets the same attributes.
+- `SpicyBillingError` (402) and `SpicyPermissionError` (403), both subclasses of `SpicyApiError`.
+- `recovery` covers 401, 40201, 40202, 403, 40301, 40302, 40303, 40309, 429 and 42901.
+
 ### Changed
 
+- A successful answer to `create_task` or `retry_task` that names no task raises `SpicyApiError` with
+  the key, instead of returning a record without `taskId`.
 - `verify_webhook` accepts bodies up to 8 MiB by default instead of 1 MiB. A delivery with a large
   input or output, such as an embedding batch, was refused on every redelivery.
 

@@ -30,6 +30,8 @@ from spicyapi import SpicyClient, output_assets
 
 client = SpicyClient()  # reads SPICY_API_KEY from the environment
 
+key = str(uuid.uuid4())                               # one per generation; keep it for resends
+
 model = client.get_model("MODEL_ID_FROM_CATALOG")     # copy a real id from list_models()
 quote = client.quote_task(model=model["model"], input_data={"prompt": "a lantern in fog"})
 print(quote["estimatedCost"], quote["maxCharge"])      # decide before you spend
@@ -37,7 +39,7 @@ print(quote["estimatedCost"], quote["maxCharge"])      # decide before you spend
 task = client.create_task(
     model=model["model"],
     input_data={"prompt": "a lantern in fog"},
-    idempotency_key=str(uuid.uuid4()),
+    idempotency_key=key,
     quote_id=quote["quoteId"],
     expected_cost=quote["estimatedCost"],
 )
@@ -228,7 +230,8 @@ Verify the raw bytes. Re-serialising the parsed JSON changes them, and the signa
 
 **Keep one idempotency key per submission.** Reuse it for every resend of that submission, including
 after a timeout or a dropped connection. A lost response does not prove the task was not created — a
-fresh key turns an unknown outcome into a second paid task.
+fresh key turns an unknown outcome into a second paid task. See
+[Recover without paying twice](#recover-without-paying-twice).
 
 **A task that succeeds is charged, even if the result disappoints.** Quote first when the price
 matters; `quote_task` reserves nothing.
@@ -266,20 +269,67 @@ video and audio in one chat request may total 14 MB, well under the 90 MiB uploa
 a client is a public key. Call from your server, or put
 `@spicyapi/proxy` in front.
 
+## Recover without paying twice
+
+When `create_task`, `retry_task` or `wait_for_terminal` fails, the exception says what is left to
+pick up. This holds for `SpicyApiError`, `SpicyTimeoutError` and a Ctrl-C alike:
+
+| attribute | meaning |
+| --- | --- |
+| `task_id` | the task that was created or was being read; read it again, do not submit it again |
+| `idempotency_key` | the key the create was sent under |
+| `outcome_unknown` | `True` when no clear answer came back, so the task may exist |
+
+```python
+import uuid
+from spicyapi import SpicyApiError, SpicyClient, SpicyTimeoutError
+
+client = SpicyClient()
+request = {"model": "MODEL_ID_FROM_CATALOG", "input_data": {"prompt": "a lantern in fog"}}
+
+try:
+    task = client.create_task(**request, idempotency_key=str(uuid.uuid4()))
+    final = client.wait_for_terminal(task["taskId"])
+except (SpicyApiError, SpicyTimeoutError) as error:
+    if error.task_id:                 # the task exists: pick it up where it is
+        final = client.wait_for_terminal(error.task_id)
+    elif error.outcome_unknown:       # it may exist: same request, same key
+        task = client.create_task(**request, idempotency_key=error.idempotency_key)
+        final = client.wait_for_terminal(task["taskId"])
+    else:                             # refused: no task and no charge
+        raise
+```
+
+A key is remembered for 24 hours, per account and API key. Sent again with the same model, input and
+`callback_url`, it returns the original task in whatever state that is, and is not charged again.
+Store the key with your own record if a generation has to survive a restart of your process.
+
 ## Errors
 
 Every failure raises `SpicyApiError` with `status`, `code`, `request_id`, `retry_after_seconds` and,
 when the server sends one, `reason` (see [Asset library](#asset-library)). Branch on `code` or
 `reason`, never on the message text — messages are translated, codes are not.
 
-`503` is shared by three different business codes, so reading the HTTP status alone is not enough:
+`402` raises the subclass `SpicyBillingError` and `403` the subclass `SpicyPermissionError`. Neither
+is ever resent automatically.
+
+`402`, `403`, `429` and `503` are each shared by several business codes, so reading the HTTP status
+alone is not enough:
 
 | code | meaning | what to do |
 | --- | --- | --- |
 | `40003` | uploaded bytes do not match their ticket | upload again |
 | `40004` | no deployment serves that parameter combination | change the parameter named in the message |
+| `40201` | the balance does not cover the request | add funds, then send it again |
+| `40202` | a spending limit of the key or account is reached | raise the limit, or wait until it resets |
+| `403` | the key lacks the permission, or the account cannot call the API now | check the key in the Console |
+| `40301` | the key is not allowed to run this model | allow the model for the key, or use another key |
+| `40302` | the key does not accept calls from this IP address | change the key's allow-list, or call from an allowed address |
+| `40303` | the region is not served | changing the key or the model does not help |
+| `40309` | the account owner has to confirm being 18 or older | confirm in the Console, then call again |
 | `40310` | the account has not verified its email address | open the verification link, then call again |
 | `40901` | the price moved before the task was created | quote again, keep the same idempotency key |
+| `42901` | too many of the account's tasks are running | wait for one to finish, then send it again |
 | `503` | a dependency is briefly unavailable | back off by `Retry-After` |
 | `50301` | the model has no usable deployment or price right now | do not hammer; refresh the catalogue |
 | `50302` | a synchronous generation failed upstream and was refunded | retry with a **new** idempotency key |

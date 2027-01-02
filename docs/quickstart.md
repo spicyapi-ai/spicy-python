@@ -26,13 +26,15 @@ client = SpicyClient()
 model_id = "MODEL_ID_FROM_CATALOG"
 payload = {"prompt": "Minimalist studio photograph of a ceramic teapot on warm oak"}
 
+key = str(uuid.uuid4())  # one per generation; keep it for resends
+
 quote = client.quote_task(model=model_id, input_data=payload)
 print("Estimated USD:", quote["estimatedCost"], "Max charge:", quote["maxCharge"])
 
 task = client.create_task(
     model=model_id,
     input_data=payload,
-    idempotency_key=str(uuid.uuid4()),
+    idempotency_key=key,
     quote_id=quote["quoteId"],
     expected_cost=quote["estimatedCost"],
 )
@@ -41,6 +43,10 @@ final = client.wait_for_terminal(task["taskId"])
 for asset in output_assets(final):
     print(asset["url"])
 ```
+
+If a call fails, do not start over with a new key: the exception carries the `task_id` or the
+`idempotency_key` to continue with. See
+[Recover without paying twice](../README.md#recover-without-paying-twice).
 
 ## 3. Inspect balance and usage
 
