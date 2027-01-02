@@ -326,8 +326,9 @@ alone is not enough:
 | `40301` | the key is not allowed to run this model | allow the model for the key, or use another key |
 | `40302` | the key does not accept calls from this IP address | change the key's allow-list, or call from an allowed address |
 | `40303` | the region is not served | changing the key or the model does not help |
-| `40309` | the account owner has to confirm being 18 or older | confirm in the Console, then call again |
+| `40309` | the input reuses an age-gated example file from a model page, and the account has not confirmed that its holder is an adult | confirm it once on that model's page (view the blurred example), then send it again; or use your own file |
 | `40310` | the account has not verified its email address | open the verification link, then call again |
+| `404` with HTTP `410` | the file existed but has expired or was deleted | resending never brings it back; run the task again, and download or save outputs before they expire |
 | `40901` | the price moved before the task was created | quote again, keep the same idempotency key |
 | `429` | requests are arriving too fast | wait for `retry_after_seconds`, then send it again under the same key |
 | `42901` | too many of the account's tasks are running | wait for one to finish, then send it again under the same key |
@@ -336,6 +337,9 @@ alone is not enough:
 | `50302` | a synchronous generation failed upstream and was refunded | retry with a **new** idempotency key |
 
 `err.recovery` carries the same guidance at runtime.
+
+Once an expired file has been cleaned up, it answers a plain `404` instead of HTTP `410`. Read the task
+to tell it from a wrong ID: a `contentState` of `expired` or `purged` means the file is gone.
 
 Retryable failures are retried with backoff inside one request's timeout. When the server's
 `Retry-After` is longer than what that timeout has left, the error is raised at once, with its

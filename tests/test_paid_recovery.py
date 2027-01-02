@@ -355,6 +355,98 @@ class ClassificationTests(unittest.TestCase):
         self.assertEqual(client_for(Script(success(record))).wait_for_terminal(TASK), record)
 
 
+class AccountHolderActionTests(unittest.TestCase):
+    """40309 and 40310 are cleared by the account holder, never by sending the request again."""
+
+    def test_both_are_sent_once_and_kept_whole(self):
+        for code in (40309, 40310):
+            for max_retries in (0, 3):
+                with self.subTest(code=code, max_retries=max_retries):
+                    answer = refusal(403, code, headers={"Retry-After": "1"})
+                    error, script = create_error(answer, max_retries=max_retries)
+                    self.assertIs(type(error), client_module.SpicyPermissionError)
+                    self.assertEqual((error.status, error.code), (403, code))
+                    self.assertEqual(error.request_id, "req_1")
+                    self.assertEqual(str(error), "Refused.")
+                    self.assertIsNone(error.reason)
+                    self.assertIs(error.outcome_unknown, False)
+                    self.assertEqual(script.keys, [KEY])
+
+    def test_the_reason_of_the_age_check_passes_through(self):
+        error, _ = create_error(refusal(403, 40309, {"reason": "adult_confirmation_required"}))
+        self.assertEqual(error.reason, "adult_confirmation_required")
+        self.assertEqual(error.recovery, client_module.RECOVERY_BY_CODE[40309])
+
+    def test_the_age_check_is_explained_by_the_example_file(self):
+        # Most accounts never meet it: only an age-gated example file in the input triggers it.
+        recovery = create_error(refusal(403, 40309))[0].recovery
+        for part in ("age-gated example file", "model's page", "your own file"):
+            self.assertIn(part, recovery)
+
+
+class GoneFileTests(unittest.TestCase):
+    """HTTP 410 with code 404: the file existed and is gone for good."""
+
+    GONE = refusal(410, 404, headers={"Retry-After": "1"})
+
+    def assert_not_told_to_resend(self, error):
+        self.assertIn("expired or was deleted", error.recovery)
+        self.assertIn("run the task again", error.recovery)
+        self.assertNotIn("same request again", error.recovery)
+
+    def test_a_download_link_and_a_save_are_asked_for_once(self):
+        calls = {
+            "create_download_url": lambda client: client.create_download_url(TASK),
+            "assets.create": lambda client: client.assets.create(
+                source="task_output", task_id=TASK, index=0
+            ),
+        }
+        for name, call in calls.items():
+            with self.subTest(name):
+                script = Script(self.GONE)
+                client = client_for(script, max_retries=3)
+                error = caught(lambda call=call, client=client: call(client))
+                self.assertIs(type(error), SpicyApiError)
+                self.assertEqual((error.status, error.code), (410, 404))
+                self.assertEqual(str(error), "Refused.")
+                self.assertEqual(len(script.keys), 1)
+                self.assert_not_told_to_resend(error)
+
+    def test_a_plain_404_keeps_its_own_meaning(self):
+        client = client_for(Script(refusal(404)))
+        error = caught(lambda: client.create_download_url(TASK))
+        self.assertEqual((error.status, error.code, error.recovery), (404, 404, ""))
+
+    def test_a_create_refused_with_it_is_settled(self):
+        error, script = create_error(self.GONE, max_retries=3)
+        self.assertEqual(script.keys, [KEY])
+        self.assertIs(error.outcome_unknown, False)
+        self.assertEqual(str(error), "Refused.")
+        self.assert_not_told_to_resend(error)
+
+    def test_a_410_that_is_not_the_platforms_settles_nothing(self):
+        for body in (b"<html>Gone</html>", b'{"message":"Gone"}', b'{"code":404,"msg":"Gone"}'):
+            with self.subTest(body=body):
+                error, _ = create_error((410, {}, body))
+                self.assertEqual(error.status, 410)
+                self.assertIs(error.outcome_unknown, True)
+                self.assertIn(KEY, str(error))
+
+    def test_it_does_not_settle_an_earlier_unclear_attempt(self):
+        error, script = create_error(ConnectionResetError("reset"), self.GONE, max_retries=1)
+        self.assertEqual(script.keys, [KEY, KEY])
+        self.assertIs(error.outcome_unknown, True)
+        self.assertIn("same Idempotency-Key", error.recovery)
+        # Running it again under a new key could pay for a second task.
+        self.assertNotIn("run the task again", error.recovery)
+
+    def test_a_wait_ended_by_it_does_not_say_to_read_the_task_again(self):
+        error = wait_error(self.GONE)
+        self.assertEqual(error.task_id, TASK)
+        self.assertEqual(str(error), "Refused.")
+        self.assert_not_told_to_resend(error)
+
+
 class SilentResendTests(unittest.TestCase):
     """The pool can send one call twice by itself, so its last answer alone settles nothing."""
 

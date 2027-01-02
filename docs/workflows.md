@@ -34,3 +34,7 @@ print(len(assets.get("items", [])))
 
 After downloading outputs, you can explicitly remove stored task artifacts with `client.purge_task(task_id)`
 or pass a shorter `retention_seconds` bound at creation time.
+
+Once an output has expired or was deleted, `create_download_url` and `assets.create` raise `SpicyApiError`
+with `status` 410 and `code` 404, or a plain 404 once it has been cleaned up. Resending never brings the
+file back: run the task again to get a new one.

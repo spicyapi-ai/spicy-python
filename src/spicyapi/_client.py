@@ -250,8 +250,10 @@ RECOVERY_BY_CODE: Mapping[int, str] = {
         "model does not help"
     ),
     40309: (
-        "the account owner has to confirm being 18 or older: do that in the Console, then send the "
-        "request again"
+        "the input reuses an age-gated example file from a model page, and the account has not "
+        "confirmed that its holder is an adult: confirm it once on the SpicyAPI website (open that "
+        "model's page and view the blurred example) and send the same request again, or use your "
+        "own file instead"
     ),
     40310: (
         "the account has not verified its email address yet, so it cannot run models or call the "
@@ -287,6 +289,15 @@ RECOVERY_BY_CODE: Mapping[int, str] = {
     ),
 }
 
+# HTTP 410 comes with the business code 404, so it cannot be told from a plain 404 by code. Left out
+# while an earlier attempt may have created a task: running it again could then pay for a second
+# one.
+_GONE_RECOVERY = (
+    "the file existed but has expired or was deleted, and resending never brings it back: run the "
+    "task again to get a new file, and download it or save it to the asset library before it "
+    "expires"
+)
+
 TransportResult = tuple[int, Mapping[str, str], bytes]
 Transport = Callable[[str, str, Mapping[str, str], bytes | None, float], TransportResult]
 
@@ -298,6 +309,9 @@ class SpicyApiError(RuntimeError):
     otherwise. Branch on it (or on ``code``) rather than on the message, which follows the
     account's error language. See ASSET_ERROR_REASONS for the values in use today; an unknown value
     is passed through as received.
+
+    ``code`` 404 needs ``status`` as well: with 404 this key sees no such resource, with 410 the
+    file existed and is gone for good.
 
     An error from create_task, retry_task or wait_for_terminal also says how to carry on without
     paying twice. SpicyTimeoutError has the same three attributes, and a KeyboardInterrupt or any
@@ -340,7 +354,7 @@ class SpicyApiError(RuntimeError):
         """
         by_code = RECOVERY_BY_CODE.get(self.code, "") if self.code is not None else ""
         if not self.outcome_unknown:
-            return by_code
+            return _GONE_RECOVERY if self.status == 410 and self.code == 404 else by_code
         resend = (
             "an earlier attempt may have created the task: "
             + _resend_advice(self, "under the same Idempotency-Key")
@@ -361,7 +375,8 @@ class SpicyPermissionError(SpicyApiError):
 
     403 is a missing key permission or an account that cannot call the API, 40301 a model the key
     may not run, 40302 an IP address outside the key's allow-list, 40303 an unserved region, 40309
-    a missing age confirmation and 40310 an unverified email address. Never retried automatically.
+    an age-gated example file in the input before the account confirmed that its holder is an adult,
+    and 40310 an unverified email address. Never retried automatically.
     """
 
 
@@ -457,6 +472,8 @@ def _is_refusal(status: int, headers: Mapping[str, str], envelope: object) -> bo
         return status == 503
     if code == 409 and _header(headers, "Retry-After"):
         return False
+    if status == 410 and code == 404:  # a file that is gone for good; 410 has no code of its own
+        return True
     return 400 <= status < 500 and status != 408 and status in (code, code // 100)
 
 
@@ -2339,7 +2356,8 @@ class SpicyClient:
         except BaseException as error:
             if task_id:
                 # A 404 means that this key cannot see such a task, so nothing is claimed about it.
-                missing = isinstance(error, SpicyApiError) and error.status == 404
+                # A 410, which has the code 404, means that there is nothing left to read.
+                missing = isinstance(error, SpicyApiError) and 404 in (error.status, error.code)
                 _annotate(
                     error,
                     "" if missing else (
@@ -2571,6 +2589,10 @@ class SpicyClient:
         only needed once that link has expired. Polling the task again works
         just as well. Fetch the returned URL without any Authorization header:
         it is itself the credential.
+
+        An output that has expired or was deleted raises with ``status`` 410
+        and ``code`` 404, or a plain 404 once it has been cleaned up. That is
+        permanent: run the task again for a new file.
         """
         if not task_id:
             raise ValueError("task_id is required")
