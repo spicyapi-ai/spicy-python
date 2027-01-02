@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import http.client
 import http.server
 import importlib.util
@@ -273,6 +274,18 @@ class SharedExceptionTests(unittest.TestCase):
             self.assertEqual(error.task_id, "job_own")
             self.assertEqual(error.__notes__[0], "a note of the application")
             self.assertEqual(len(error.__notes__), 2)
+
+
+@dataclasses.dataclass(frozen=True)
+class FrozenError(Exception):
+    detail: str
+
+
+class FrozenExceptionTests(unittest.TestCase):
+    def test_an_exception_that_takes_no_details_still_reaches_the_caller(self):
+        raised = FrozenError("the custom transport failed")
+        self.assertIs(create_error(raised)[0], raised)
+        self.assertIs(wait_error(raised), raised)
 
 
 class WaitFailureTests(unittest.TestCase):

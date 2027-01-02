@@ -516,8 +516,9 @@ def _annotate(
     if earlier in getattr(error, "__notes__", ()):
         error.__notes__.remove(earlier)
     if advice:
-        error.add_note(advice)
-        before["note"] = advice
+        with contextlib.suppress(AttributeError, TypeError):  # a frozen exception takes no note
+            error.add_note(advice)
+            before["note"] = advice
 
 
 def _resend_advice(error: BaseException, key: str) -> str:
