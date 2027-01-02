@@ -296,8 +296,8 @@ except (SpicyApiError, SpicyTimeoutError) as error:
     elif error.outcome_unknown:       # it may exist: same request, same key
         task = client.create_task(**request, idempotency_key=error.idempotency_key)
         final = client.wait_for_terminal(task["taskId"])
-    else:                             # refused: no task and no charge
-        raise
+    else:                             # refused: error.recovery says what to change. Keep the
+        raise                         # key unless it asks for a new one
 ```
 
 A key is remembered for 24 hours, per account and API key. Sent again with the same model, input and
@@ -329,7 +329,8 @@ alone is not enough:
 | `40309` | the account owner has to confirm being 18 or older | confirm in the Console, then call again |
 | `40310` | the account has not verified its email address | open the verification link, then call again |
 | `40901` | the price moved before the task was created | quote again, keep the same idempotency key |
-| `42901` | too many of the account's tasks are running | wait for one to finish, then send it again |
+| `429` | requests are arriving too fast | wait for `retry_after_seconds`, then send it again under the same key |
+| `42901` | too many of the account's tasks are running | wait for one to finish, then send it again under the same key |
 | `503` | a dependency is briefly unavailable | back off by `Retry-After` |
 | `50301` | the model has no usable deployment or price right now | do not hammer; refresh the catalogue |
 | `50302` | a synchronous generation failed upstream and was refunded | retry with a **new** idempotency key |

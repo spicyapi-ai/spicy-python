@@ -227,12 +227,11 @@ RECOVERY_BY_CODE: Mapping[int, str] = {
         "Resending with the same key is refused again"
     ),
     40201: (
-        "the balance does not cover this request and nothing was charged: add funds in the "
-        "Console, then send it again. Resending before that is refused again"
+        "the balance does not cover this request: add funds in the Console, then send it again"
     ),
     40202: (
-        "a spending limit of this key or account is reached and nothing was charged: raise the "
-        "limit in the Console or wait until it resets. Adding funds does not help"
+        "a spending limit of this key or account is reached: raise the limit in the Console or "
+        "wait until it resets. Adding funds does not help"
     ),
     403: (
         "this key lacks the permission for this call, or the account cannot call the API right "
@@ -260,17 +259,19 @@ RECOVERY_BY_CODE: Mapping[int, str] = {
         "same key works as soon as the address is verified; resending before that is refused again"
     ),
     40901: (
-        "the quote expired or the price changed before the funds were reserved: quote again and "
-        "resend with the new quoteId and expectedCost. Keep the original Idempotency-Key so an "
-        "already accepted task is recovered instead of created twice"
+        "the quote expired or the price changed: quote again and resend with the new quoteId and "
+        "expectedCost. Keep the original Idempotency-Key so an already accepted task is recovered "
+        "instead of created twice"
     ),
     429: (
-        "requests are arriving too fast and this one was not processed: wait for "
-        "retry_after_seconds when it is set, then send it again"
+        "requests are arriving too fast: wait for retry_after_seconds when it is set, then send "
+        "the request again, under the same Idempotency-Key if it had one"
     ),
+    # Says nothing about whether a task exists: another copy of this request, still being accepted,
+    # may be what holds the last slot.
     42901: (
-        "too many tasks of this account are running and no task was created: wait for one to "
-        "finish, then send the request again"
+        "too many tasks of this account are running: wait for one to finish, then send the "
+        "request again under the same Idempotency-Key"
     ),
     50301: (
         "the model has no usable deployment or effective price right now: retry later with "
@@ -341,8 +342,9 @@ class SpicyApiError(RuntimeError):
         if not self.outcome_unknown:
             return by_code
         resend = (
-            "an earlier attempt may have created the task: send the same request again under the "
-            "same Idempotency-Key, which returns that task instead of creating a second one"
+            "an earlier attempt may have created the task: "
+            + _resend_advice(self, "under the same Idempotency-Key")
+            + ", which returns that task instead of creating a second one"
         )
         return f"{by_code}. {resend[0].upper()}{resend[1:]}" if by_code else resend
 
@@ -474,42 +476,73 @@ def _names_a_task(data: object) -> bool:
     return isinstance(task_id, str) and bool(task_id.strip())
 
 
-def _annotate(error: BaseException, advice: str, **fields: object) -> None:
-    """Add recovery details to an exception without changing what it is.
+def _annotate(
+    error: BaseException,
+    advice: str,
+    *,
+    task_id: str | None = None,
+    idempotency_key: str | None = None,
+    outcome_unknown: bool = False,
+) -> None:
+    """Add the recovery details of this call to an exception without changing what it is.
 
     The advice extends the message of this package's own errors. Anything else (KeyboardInterrupt, a
     cancellation, a custom transport's exception) keeps its arguments and carries it as a note.
+
+    A transport may raise the same object every time, so what an earlier call added is taken off
+    first: a task ID left over from a wait would send the caller to the wrong task.
     """
-    for name, value in fields.items():
+    before = error.__dict__.setdefault("_before_recovery", {
+        "args": error.args,
+        "task_id": getattr(error, "task_id", None),
+        "idempotency_key": getattr(error, "idempotency_key", None),
+    })
+    for name, value in (
+        ("task_id", task_id or before["task_id"]),
+        ("idempotency_key", idempotency_key or before["idempotency_key"]),
+        ("outcome_unknown", outcome_unknown),
+    ):
         with contextlib.suppress(AttributeError, TypeError):  # it takes no attributes
             setattr(error, name, value)
-    if not advice:
+
+    if isinstance(error, SpicyApiError | SpicyTimeoutError) and before["args"]:
+        message, *rest = before["args"]
+        if advice:
+            separator = " " if str(message).endswith((".", "!", "?")) else ". "
+            message = f"{message}{separator}{advice}"
+        error.args = (message, *rest)
         return
-    if isinstance(error, SpicyApiError | SpicyTimeoutError) and error.args:
-        message = str(error.args[0])
-        if advice not in message:
-            separator = " " if message.endswith((".", "!", "?")) else ". "
-            error.args = (f"{message}{separator}{advice}", *error.args[1:])
-    elif advice not in getattr(error, "__notes__", ()):
+    earlier = before.pop("note", None)
+    if earlier in getattr(error, "__notes__", ()):
+        error.__notes__.remove(earlier)
+    if advice:
         error.add_note(advice)
+        before["note"] = advice
+
+
+def _resend_advice(error: BaseException, key: str) -> str:
+    wait = getattr(error, "retry_after_seconds", None)
+    send = f"wait {math.ceil(wait)}s, then send" if wait else "send"
+    return f"{send} the same request again {key}"
 
 
 def _annotate_create(error: BaseException, key: str, outcome: _CreateOutcome) -> None:
     advice = ""
     if outcome.task_id is not None:
-        _annotate(error, "", task_id=outcome.task_id)
         advice = (
             f"Task {outcome.task_id} was created and is billed as usual. Read it with "
             f"wait_for_terminal({outcome.task_id!r}); do not submit it again"
         )
     elif outcome.unknown:
+        resend = _resend_advice(error, f"with idempotency_key={key!r}")
         advice = (
-            "The task may have been created. Send the same request again with "
-            f"idempotency_key={key!r}: an existing task is returned instead of a second paid one"
+            f"The task may have been created. {resend[0].upper()}{resend[1:]}: an existing task is "
+            "returned instead of a second paid one"
         )
     _annotate(
         error,
         advice,
+        task_id=outcome.task_id,
         idempotency_key=key,
         outcome_unknown=outcome.task_id is None and outcome.unknown,
     )

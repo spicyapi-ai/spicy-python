@@ -26,7 +26,7 @@
 
 `SpicyApiError` and `SpicyTimeoutError` carry `task_id`, `idempotency_key` and `outcome_unknown` when
 they come from `create_task`, `retry_task` or `wait_for_terminal`. A `KeyboardInterrupt`, or any other
-exception that ends one of those calls, gets the attributes that apply. See
+exception that ends one of those calls, gets the same three attributes. See
 [Recover without paying twice](../README.md#recover-without-paying-twice).
 
 The client is synchronous. When you run it in a worker thread, for example with `asyncio.to_thread`,

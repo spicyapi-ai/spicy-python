@@ -137,6 +137,32 @@ class CreateFailureTests(unittest.TestCase):
                 self.assert_may_exist(error)
                 self.assertIn("same Idempotency-Key", error.recovery)
 
+    def test_recovery_does_not_deny_what_it_then_warns_about(self):
+        for status, code in ((402, 40201), (402, 40202), (409, 40901), (429, 429), (429, 42901)):
+            with self.subTest(code=code):
+                answer = refusal(status, code)
+                error, _ = create_error(
+                    ConnectionResetError("reset"), answer, answer, max_retries=1
+                )
+                self.assertIs(error.outcome_unknown, True)
+                self.assertIn("may have created the task", error.recovery)
+                self.assertNotRegex(
+                    error.recovery, "nothing was|no task was|not processed|were reserved"
+                )
+
+    def test_a_rate_limit_says_to_keep_the_key(self):
+        for code in (429, 42901):
+            with self.subTest(code=code):
+                error, _ = create_error(refusal(429, code))
+                self.assertIn("same Idempotency-Key", error.recovery)
+                # Another copy of the request, still being accepted, may hold the last slot.
+                self.assertNotIn("no task was", error.recovery)
+
+    def test_a_server_that_names_a_wait_is_waited_for_first(self):
+        error, _ = create_error(refusal(409, headers={"Retry-After": "2"}))
+        self.assertIn("Wait 2s, then send the same request again", str(error))
+        self.assertIn("wait 2s, then send the same request again", error.recovery)
+
     def test_a_refunded_failure_asks_for_a_new_key_only(self):
         error, _ = create_error(ConnectionResetError("reset"), refusal(503, 50302), max_retries=1)
         self.assertIs(error.outcome_unknown, False)
@@ -194,6 +220,59 @@ class CreateFailureTests(unittest.TestCase):
         task = client.create_task(**request, idempotency_key=error.idempotency_key)
         self.assertEqual(task["taskId"], TASK)
         self.assertEqual(script.keys, [KEY, KEY])
+
+
+class SharedExceptionTests(unittest.TestCase):
+    """A transport may raise one exception object every time. No call may leave its mark on it."""
+
+    def shared(self):
+        return (
+            SpicyApiError("reset"), RuntimeError("own"), KeyboardInterrupt(),
+            asyncio.CancelledError(),
+        )
+
+    def told(self, error):
+        return "\n".join([str(error), *getattr(error, "__notes__", [])])
+
+    def create(self, client):
+        return caught(lambda: client.create_task(
+            model="maker/model", input_data={"prompt": "a lighthouse"}, idempotency_key=KEY
+        ))
+
+    def test_a_create_does_not_inherit_the_task_of_an_earlier_wait(self):
+        for error in self.shared():
+            with self.subTest(type(error).__name__):
+                client = client_for(Script(error, error))
+                self.assertIs(caught(lambda c=client: c.wait_for_terminal(TASK)), error)
+                self.assertEqual(error.task_id, TASK)
+                self.assertIs(self.create(client), error)
+                self.assertIsNone(error.task_id)
+                self.assertEqual(error.idempotency_key, KEY)
+                self.assertIs(error.outcome_unknown, True)
+                self.assertNotIn(TASK, self.told(error))
+                self.assertIn(KEY, self.told(error))
+
+    def test_a_wait_does_not_inherit_the_key_of_an_earlier_create(self):
+        for error in self.shared():
+            with self.subTest(type(error).__name__):
+                client = client_for(Script(error, error))
+                self.create(client)
+                self.assertIs(caught(lambda c=client: c.wait_for_terminal(TASK)), error)
+                self.assertEqual(error.task_id, TASK)
+                self.assertIsNone(error.idempotency_key)
+                self.assertIs(error.outcome_unknown, False)
+                self.assertNotIn(KEY, self.told(error))
+
+    def test_what_the_exception_already_carried_is_kept(self):
+        error = RuntimeError("own")
+        error.task_id = "job_own"
+        error.add_note("a note of the application")
+        for _ in range(2):
+            self.create(client_for(Script(error)))
+            self.assertEqual(error.args, ("own",))
+            self.assertEqual(error.task_id, "job_own")
+            self.assertEqual(error.__notes__[0], "a note of the application")
+            self.assertEqual(len(error.__notes__), 2)
 
 
 class WaitFailureTests(unittest.TestCase):
