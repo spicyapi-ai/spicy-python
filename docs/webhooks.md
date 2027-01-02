@@ -22,3 +22,8 @@ def handle_webhook(raw_body: bytes, headers: dict[str, str]) -> dict:
 
 Always pass the exact raw request bytes before JSON decoding. Re-serializing parsed JSON changes
 the byte stream and invalidates the HMAC check.
+
+A delivery carries the whole task record, including its input and output, so it can be several MiB.
+`verify_webhook` accepts up to 8 MiB by default (`max_body_bytes` changes that). Set the body limit of
+your web server or framework at least as high: a delivery that is too large once is too large on every
+redelivery.

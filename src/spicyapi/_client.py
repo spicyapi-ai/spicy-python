@@ -169,7 +169,10 @@ CONTENT_TYPE_BY_SUFFIX = {
 }
 
 WEBHOOK_TOLERANCE_SECONDS = 300
-WEBHOOK_MAX_BODY_BYTES = 1024 * 1024
+# A delivery carries the whole task record: the request input (up to 2 MiB) and the output, which
+# for an embedding batch runs to several MiB on its own. Refusing one is permanent, because every
+# redelivery is the same size. MAX_RESPONSE_BYTES, which bounds reading that record, is the same.
+WEBHOOK_MAX_BODY_BYTES = 8 * 1024 * 1024
 
 # Prefix of a saved asset's stable reference, as in ``spicy://a/ast_...``.
 ASSET_URI_PREFIX = "spicy://a/"
